@@ -11,8 +11,6 @@ alignas(32) static const shz_vec4_t corner_inputs[4] = {
 
 void _render_confetti_TR(void *data) {
   confetti_cluster_t *cluster = (confetti_cluster_t *)data;
-  pvr_dr_state_t state;
-  pvr_dr_init(&state);
 
   pvr_sprite_cxt_t cxt;
   pvr_sprite_cxt_col(&cxt, PVR_LIST_TR_POLY);
@@ -47,9 +45,8 @@ void _render_confetti_TR(void *data) {
 
     hdr_s.argb = shz_vec3_cross(v0, v1).z < 0.0f ? cluster->color_dst.raw
                                                  : cluster->color_src.raw;
-    enj_draw_sprite(corners, &state, &hdr_s, NULL);
+    enj_draw_sprite(corners, &hdr_s, NULL);
   }
-  pvr_dr_finish();
 }
 
 void render_confetti(confetti_cluster_t *cluster) {

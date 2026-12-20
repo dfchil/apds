@@ -1,3 +1,4 @@
+ENJ_BASENAME := apds
 ENJ_CFLAGS +=-fms-extensions
 ENJ_INJECT_QFONT:=1
 ENJ_LDLIBS +=-lsh4zam

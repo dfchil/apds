@@ -31,8 +31,8 @@ void _render_confetti_TR(void *data) {
         shz_quat_from_axis_angle(particle->rotation, angle);
     shz_xmtrx_init_translation(particle->position.x * ENJ_XSCALE,
                                vid_mode->height - particle->position.y, 5.0f);
-    shz_xmtrx_apply_scale(ENJ_XSCALE, 1.0f, 1.0f);
-    shz_xmtrx_apply_rotation_quat(rotation_quat);
+    shz_xmtrx_scale_3x3(ENJ_XSCALE, 1.0f, 1.0f);
+    shz_xmtrx_rotate_quat(rotation_quat);
 
     for (int c = 0; c < 4; c++) {
       shz_vec3_deref(corners[c]) =

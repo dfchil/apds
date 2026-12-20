@@ -1,1 +1,1 @@
-enDjinn/Makefile.prime
+enDjinn/base_link.mk

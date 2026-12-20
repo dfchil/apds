@@ -31,7 +31,7 @@ void _render_package_TR(void *data) {
       ((float)((scene_t *)pkg->origin->scene)->offset_x + pkg->position.x) *
           ENJ_XSCALE,
       vid_mode->height - pkg->position.y, PKG_Z);
-  shz_xmtrx_apply_scale(ENJ_XSCALE, -1.0f, 1.0f);
+  shz_xmtrx_scale_3x3(ENJ_XSCALE, -1.0f, 1.0f);
 
   alignas(32) float pgk_corners[4][3];
   for (int c = 0; c < 4; c++) {

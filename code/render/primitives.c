@@ -7,7 +7,7 @@ void render_strip_line_col(shz_vec2_t *points, int point_count, shz_vec3_t *offs
                        float *zvalues) {
   shz_xmtrx_init_translation(offset->x * ENJ_XSCALE,
                              vid_mode->height - offset->y, offset->z);
-  shz_xmtrx_apply_scale(ENJ_XSCALE, -1.0f, 1.0f);
+  shz_xmtrx_scale_3x3(ENJ_XSCALE, -1.0f, 1.0f);
 
   pvr_poly_cxt_t cxt;
   pvr_poly_cxt_col(&cxt, list);

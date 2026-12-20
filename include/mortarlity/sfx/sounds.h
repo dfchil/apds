@@ -10,5 +10,6 @@ typedef enum : uint8_t {
 } sfx_ref_t;
 
 void sfx_init();
+void sfx_shutdown();
 int sfx_play(sfx_ref_t sfx, int volume, int pan);
 int sfx_pos2pan(float xpos);

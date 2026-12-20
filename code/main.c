@@ -8,6 +8,9 @@ int main(__unused int argc, __unused char** argv) {
   player_setup_colors();
 
   enj_state_init_defaults();
+  // AICAflow loads its own firmware onto the AICA (sfx_init): KOS's sound
+  // driver is not loaded first.
+  enj_state_get()->flags.no_snd_init = 1;
   enj_state_soft_reset_set((ENJ_BUTTON_DOWN << (8 << 1)) | ENJ_BUTTON_DOWN);
   enj_state_startup();
   sfx_init();
@@ -23,5 +26,6 @@ int main(__unused int argc, __unused char** argv) {
 
   enj_mode_push(&titlescreen);
   enj_state_run();
+  sfx_shutdown();
   return 0;
 }

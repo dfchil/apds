@@ -1,3 +1,6 @@
 [submodule "enDjinn"]
 	path = enDjinn
 	url = https://github.com/dfchil/enDjinn.git
+[submodule "AICAflow"]
+	path = AICAflow
+	url = https://github.com/dfchil/AICAflow.git

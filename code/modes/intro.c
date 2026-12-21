@@ -70,7 +70,7 @@ static const uint8_t music_afv[] = {
 #ifdef INTRO_STOP_AT /* test runs: stop early */
 #define T_END ((float)INTRO_STOP_AT)
 #else
-#define T_END (T_FINAL + 4.5f)
+#define T_END (T_FINAL + 7.3f) /* the last words are gone by T_FINAL + 7 */
 #endif
 
 /* CPU time by part, summed over a second, for the console log. */
@@ -586,8 +586,8 @@ static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int d
  * xmtrx_screen() before that list's vertices. */
 static float roll_c = 1.0f, roll_s, roll_cx;
 
-static void xmtrx_screen(void) {
-  const float c = roll_c, sn = roll_s, cx = roll_cx, hy = HORIZON_Y;
+static void xmtrx_turn(float c, float sn) {
+  const float cx = roll_cx, hy = HORIZON_Y;
   static shz_mat4x4_t m;
   m.col[0] = (shz_vec4_t){.x = xs * c, .y = sn, .z = 0.0f, .w = 0.0f};
   m.col[1] = (shz_vec4_t){.x = -xs * sn, .y = c, .z = 0.0f, .w = 0.0f};
@@ -595,6 +595,8 @@ static void xmtrx_screen(void) {
   m.col[3] = (shz_vec4_t){.x = xs * (cx - cx * c + hy * sn), .y = hy - cx * sn - hy * c, .z = 0.0f, .w = 1.0f};
   shz_xmtrx_load_4x4(&m);
 }
+
+static void xmtrx_screen(void) { xmtrx_turn(roll_c, roll_s); }
 
 static inline void vtx_uv(float x, float y, float z, float u, float v, uint32_t c, bool eol) {
   pvr_vertex_t *p = (pvr_vertex_t *)pvr_dr_target();
@@ -913,11 +915,136 @@ static void draw_op_body(void) {
   }
 }
 
+/* ---------------------------------------------------------------- words
+ * Four lines typed out a letter at a time, like a terminal, with a block
+ * cursor: the first three after the trumpet calls (gone before each
+ * crescendo's top), the last dark on the white at the end. The letters are
+ * an angular stroke font on a 4 x 8 grid (x-height 2..6, ascenders from 0,
+ * descenders to 8), each stroke a thin quad with a faint wide glow under
+ * it, upright on the screen (no roll). A glyph is strokes of points split
+ * by '|', each point two hex digits: x and y in half units. */
+static const char *const glyph_strokes[128] = {
+    ['a'] = "04 84 8c 0c 08 88",
+    ['b'] = "00 0c 8c 84 04",
+    ['d'] = "80 8c 0c 04 84",
+    ['e'] = "08 88 84 04 0c 8c",
+    ['f'] = "80 40 22 2c|04 64",
+    ['g'] = "8c 0c 04 84 8g 0g",
+    ['h'] = "00 0c|04 84 8c",
+    ['i'] = "44 4c|40 41",
+    ['l'] = "40 4c",
+    ['m'] = "0c 04 84 8c|44 4c",
+    ['n'] = "0c 04 84 8c",
+    ['o'] = "04 84 8c 0c 04",
+    ['r'] = "0c 04 84 86",
+    ['s'] = "84 04 08 88 8c 0c",
+    ['t'] = "20 2c 6c|04 64",
+    ['u'] = "04 0c 8c 84",
+    ['v'] = "04 4c 84",
+    ['w'] = "04 2c 46 6c 84",
+    ['\''] = "40 43",
+};
+
+#define WORD_U 2.0f               /* pixels per grid unit */
+#define WORD_ADV (6.0f * WORD_U)  /* letter advance */
+#define WORD_CPS 16.0f            /* letters a second */
+#define WORD_FADE 1.0f
+#define Z_WORDS 1.0f
+
+static const struct {
+  float t0, t1; /* typing starts at t0; fades out from t1 */
+  float y;      /* baseline */
+  rgb_t c;
+  float glow;
+  const char *text;
+} words[] = {
+    {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "we did some of the things we shouldn't have"},
+    {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "we didn't do some of the things we should have"},
+    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "starting over"},
+    {T_WHITE1 - 0.2f, T_FINAL + 6.0f, 246.0f, {0.03f, 0.20f, 0.09f}, 0.0f, "this time it must be different"},
+};
+
+static inline int hexv(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+
+static inline uint32_t plain_argb(float a, rgb_t c) {
+  return ((uint32_t)(int)shz_fmaf(clamp01(a), 255.0f, 0.5f) << 24) |
+         ((uint32_t)(int)shz_fmaf(clamp01(c.r), 255.0f, 0.5f) << 16) |
+         ((uint32_t)(int)shz_fmaf(clamp01(c.g), 255.0f, 0.5f) << 8) | (uint32_t)(int)shz_fmaf(clamp01(c.b), 255.0f, 0.5f);
+}
+
+/* A stroke from (x0, y0) to (x1, y1), hw wide either side, its ends
+ * carried hw past the points so the joins close. */
+static void stroke(float x0, float y0, float x1, float y1, float hw, uint32_t c) {
+  const float dx = x1 - x0, dy = y1 - y0, l2 = shz_fmaf(dx, dx, dy * dy);
+  float ux = 0.0f, uy = 1.0f;
+  if (l2 > 1e-6f) {
+    const float il = shz_inv_sqrtf_fsrra(l2);
+    ux = dx * il;
+    uy = dy * il;
+  }
+  const float ex = ux * hw, ey = uy * hw, nx = -ey, ny = ex;
+  vtx(x0 - ex + nx, y0 - ey + ny, Z_WORDS, c, false);
+  vtx(x0 - ex - nx, y0 - ey - ny, Z_WORDS, c, false);
+  vtx(x1 + ex + nx, y1 + ey + ny, Z_WORDS, c, false);
+  vtx(x1 + ex - nx, y1 + ey - ny, Z_WORDS, c, true);
+}
+
+static void glyph(char ch, float ox, float oy, float hw, uint32_t c) {
+  const char *p = glyph_strokes[(unsigned char)ch & 127];
+  if (!p) return;
+  float lx = 0.0f, ly = 0.0f;
+  bool have = false;
+  while (*p) {
+    if (*p == '|') have = false;
+    if (*p == '|' || *p == ' ') {
+      p++;
+      continue;
+    }
+    const float x = shz_fmaf((float)hexv(p[0]), 0.5f * WORD_U, ox), y = shz_fmaf((float)hexv(p[1]), 0.5f * WORD_U, oy);
+    p += 2;
+    if (have) stroke(lx, ly, x, y, hw, c);
+    lx = x;
+    ly = y;
+    have = true;
+  }
+}
+
+static void draw_words(void) {
+  const float t = s.t, W = (float)vid_mode->width;
+  bool header = false;
+  for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+    if (t < words[w].t0 || t > words[w].t1 + WORD_FADE) continue;
+    const int len = (int)strlen(words[w].text);
+    int shown = (int)((t - words[w].t0) * WORD_CPS);
+    shown = shown > len ? len : shown;
+    const float a = 1.0f - clamp01((t - words[w].t1) * (1.0f / WORD_FADE));
+    if (!header) {
+      xmtrx_turn(1.0f, 0.0f);
+      hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_INVSRCALPHA, false, false,
+              PVR_DEPTHCMP_ALWAYS, false);
+      header = true;
+    }
+    const float x0 = (W - ((float)len * WORD_ADV - 2.0f * WORD_U)) * 0.5f, y0 = words[w].y - 6.0f * WORD_U;
+    /* Glow first, then the core over it. */
+    for (int pass = words[w].glow > 0.0f ? 0 : 1; pass < 2; pass++) {
+      const float hw = pass ? 0.8f : 2.6f;
+      const uint32_t c = plain_argb(pass ? a : a * words[w].glow, words[w].c);
+      for (int i = 0; i < shown; i++) glyph(words[w].text[i], shz_fmaf((float)i, WORD_ADV, x0), y0, hw, c);
+    }
+    /* The cursor: on while typing, then blinking. */
+    if (shown < len || shz_fractf(t * 2.5f) < 0.5f) {
+      const float cx = shz_fmaf((float)shown, WORD_ADV, x0);
+      quad(cx, y0 + WORD_U, cx + 4.0f * WORD_U, y0 + 6.0f * WORD_U, Z_WORDS, plain_argb(a * 0.85f, words[w].c));
+    }
+  }
+}
+
 static void draw_tr_body(void);
 static void draw_tr(void *data) {
   (void)data;
   uint64_t t = prof_now();
   draw_tr_body();
+  draw_words();
   prof_add(P_TR, &t);
   if (prof_frame > prof_worst) prof_worst = prof_frame;
   prof_frame = 0;

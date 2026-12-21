@@ -47,6 +47,16 @@
 alignas(32) static const uint8_t music_afb[] = {
 #embed "../../build/intro/sunrise.afb"
 };
+#ifdef INTRO_SWAP_MS
+/* The song in two parts: bank A (slot 1) up to INTRO_SWAP_MS, bank B (slot 2)
+ * after it, in the same AICA RAM. B streams in by DMA from here. */
+alignas(32) static const uint8_t music_a_afb[] = {
+#embed "../../build/intro/sunrise.a.afb"
+};
+alignas(32) static const uint8_t music_b_afb[] = {
+#embed "../../build/intro/sunrise.b.afb"
+};
+#endif
 alignas(32) static const uint8_t music_afx[] = {
 #embed "../../build/intro/sunrise.afx"
 };
@@ -702,6 +712,14 @@ static struct {
   bool started, done;
   enj_mode_t *after;
   afx_bank_t bank;
+#ifdef INTRO_SWAP_MS
+  afx_bank_t bank_a, bank_b;
+  afx_asset_t b_stream;      /* bank B while it streams in */
+  uint32_t b_done, b_queued; /* bytes of B in AICA RAM, and in the DMA */
+  int swap;                  /* 0 before, 1 streaming, 2 bound, -1 failed */
+  float swap_t0, swap_t1;    /* song seconds the swap began and ended */
+  uint32_t a_addr, b_addr;   /* where A and B sat in AICA RAM */
+#endif
   afx_asset_t flow;
   afx_instance_t instance;
   uint32_t start_tick;
@@ -722,14 +740,27 @@ static int music_start(void) {
     printf("intro: sound RAM base %u limit %u free %u largest %u, bank file %u\n", (unsigned)ms.dynamic_base,
            (unsigned)ms.asset_limit, (unsigned)ms.free_bytes, (unsigned)ms.largest_free_block,
            (unsigned)sizeof(music_afb));
-  int r = afx_bank_load_memory(&s.bank, music_afb, sizeof(music_afb));
-  if (!r) r = afx_bank_flow_upload(&s.bank, music_afx, sizeof(music_afx), &s.flow);
+  int r = 0;
+  /* The reverb's ring first: allocated after the banks it would sit right
+   * after A and leave B (bigger than A) no room at the swap. */
 #ifdef INTRO_DSP_HALL
   if (!r) r = sunrise_hall_program(&program);
   if (!r) r = afx_dsp_scene_program_ring(&program, sizeof(program), INTRO_DSP_RBL);
 #else
   if (!r) r = afx_dsp_program_preset(&program, INTRO_DSP);
   if (!r) r = afx_dsp_scene_program(&program, sizeof(program));
+#endif
+  if (!r) r = afx_bank_load_memory(&s.bank, music_afb, sizeof(music_afb));
+#ifdef INTRO_SWAP_MS
+  /* A loads and binds after the flow, so it is last in AICA RAM: its room
+   * and the free space after it take the bigger B. */
+  const afx_bank_t *banks[3] = {&s.bank, NULL, NULL};
+  if (!r) r = afx_flow_upload(banks, 3, music_afx, sizeof(music_afx), &s.flow);
+  if (!r) r = afx_bank_load_memory(&s.bank_a, music_a_afb, sizeof(music_a_afb));
+  if (!r) r = afx_flow_bank_bind(s.flow, 1, &s.bank_a);
+  if (!r) s.a_addr = afx_asset_addr(s.bank_a.asset);
+#else
+  if (!r) r = afx_bank_flow_upload(&s.bank, music_afx, sizeof(music_afx), &s.flow);
 #endif
   if (!r) r = afx_instance_activate(s.flow, &s.instance);
   if (!r) r = afx_instance_gain(s.instance, 255);
@@ -746,6 +777,64 @@ static int music_start(void) {
   return r;
 }
 
+#ifdef INTRO_SWAP_MS
+static uint32_t rd32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+#define SWAP_CHUNK (128u * 1024u)
+/* sunrise.swp is right at tempo 1.0; at 1.08 A's last release (it runs in
+ * wall time) ends at ~63.995 s song time, and B's first note is at 64.536 s:
+ * swap 100 ms later. */
+#define SWAP_AT_MS (INTRO_SWAP_MS + 100)
+/* Once a frame: at INTRO_SWAP_MS empty slot 1 and free A, then stream B into
+ * its room a DMA chunk a frame (afx_bank_load_memory would hold the CPU
+ * ~134 ms), and fill slot 2 with it. */
+static void music_swap_step(void) {
+  if (!s.music_ok || s.swap < 0 || s.swap == 2) return;
+  const uint8_t *b = music_b_afb;
+  const uint32_t data_at = rd32(b + 16), bytes = rd32(b + 20);
+  int r = 0;
+  if (s.swap == 0) {
+    if (s.t * 1000.0f < (float)SWAP_AT_MS) return;
+    s.swap_t0 = s.t;
+    r = afx_flow_bank_unbind(s.flow, 1);
+    if (!r) r = afx_bank_release(&s.bank_a);
+    if (!r) r = afx_sample_bank_stream_begin(bytes, &s.b_stream);
+    s.b_done = s.b_queued = 0;
+    s.swap = 1;
+  }
+  if (!r && s.b_queued) {
+    bool complete = false;
+    r = afx_sample_bank_stream_dma_poll(s.b_stream, &complete);
+    if (!r && !complete) return;
+    s.b_done += s.b_queued;
+    s.b_queued = 0;
+  }
+  if (!r && s.b_done < bytes) {
+    const uint32_t n = bytes - s.b_done < SWAP_CHUNK ? bytes - s.b_done : SWAP_CHUNK;
+    r = afx_sample_bank_stream_dma_begin(s.b_stream, s.b_done, b + data_at + s.b_done, n);
+    if (!r) s.b_queued = n;
+  } else if (!r) {
+    r = afx_sample_bank_stream_finish(s.b_stream);
+    if (!r) {
+      s.bank_b = (afx_bank_t){.asset = s.b_stream, .id = {rd32(b + 8), rd32(b + 12)}, .bytes = bytes};
+      s.b_stream = 0;
+      s.b_addr = afx_asset_addr(s.bank_b.asset);
+      r = afx_flow_bank_bind(s.flow, 2, &s.bank_b);
+    }
+    if (!r) {
+      s.swap = 2;
+      s.swap_t1 = s.t;
+    }
+  }
+  if (r) {
+    s.swap = -1;
+    s.swap_t1 = s.t;
+    printf("intro: bank swap failed (%d)\n", r);
+  }
+}
+#endif
+
 static void music_end(void) {
   if (s.instance) {
     afx_instance_status_t st;
@@ -761,6 +850,12 @@ static void music_end(void) {
   afx_dsp_scene_disable();
   if (s.flow) afx_asset_free(s.flow);
   afx_bank_release(&s.bank);
+#ifdef INTRO_SWAP_MS
+  if (s.b_stream) afx_asset_free(s.b_stream); /* cancels an unfinished stream */
+  s.b_stream = 0;
+  afx_bank_release(&s.bank_a);
+  afx_bank_release(&s.bank_b);
+#endif
   s.flow = 0;
   s.instance = 0;
 }
@@ -1145,6 +1240,11 @@ static void intro_finish(void) {
          (int)(s.t * 1000.0f), s.frames, s.late_frames, (int)(s.worst_build_ms * 1000.0f),
          (int)(s.worst_draw_ms * 1000.0f),
          (int)(s.worst_render_ms * 1000.0f), (unsigned)st.vtx_buffer_used_max);
+#ifdef INTRO_SWAP_MS
+  printf("intro: bank swap %s, %d..%d ms song time, A at 0x%06x, B at 0x%06x\n",
+         s.swap == 2 ? "done" : s.swap < 0 ? "FAILED" : "not finished", (int)(s.swap_t0 * 1000.0f),
+         (int)(s.swap_t1 * 1000.0f), (unsigned)s.a_addr, (unsigned)s.b_addr);
+#endif
   music_end();
   pvr_set_presort_mode(false);
   if (tex_disc) pvr_mem_free(tex_disc);
@@ -1167,6 +1267,9 @@ static void intro_updater(void *data) {
 
   if (s.music_ok) s.t = (float)(int32_t)(afx_status_timer_ticks() - s.start_tick) * (INTRO_TEMPO / 1000.0f);
   else s.t = (float)(int32_t)(timer_ms_gettime64() - s.clock0_ms) * (INTRO_TEMPO / 1000.0f);
+#ifdef INTRO_SWAP_MS
+  music_swap_step();
+#endif
   s.t = shz_fmaxf(s.t, 0.0f);
 
   enj_ctrlr_state_t **ctrl = enj_ctrl_get_states();
@@ -1211,8 +1314,9 @@ static void intro_updater(void *data) {
     if (render > s.worst_render_ms) s.worst_render_ms = render;
   }
   s.frames++;
-#if defined(APDS_INTRO_EXIT) || defined(APDS_INTRO_LOG)
-  /* Test builds only: the print itself makes its frame late. */
+#if (defined(APDS_INTRO_EXIT) || defined(APDS_INTRO_LOG)) && !defined(APDS_INTRO_QUIET)
+  /* Test builds only (APDS_INTRO_QUIET for a capture): the print itself
+   * makes its frame late. */
   if ((int)s.t != s.print_second) {
     s.print_second = (int)s.t;
     printf("intro: t=%d fps=%d build=%d us draw=%d us render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm roll=%d mrad\n",

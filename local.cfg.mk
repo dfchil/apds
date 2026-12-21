@@ -64,7 +64,16 @@ ifneq ($(APDS_INTRO_HALL),)
 APDS_INTRO_FILES += $(ENJ_BUILDDIR)/intro/hall.h
 $(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -DINTRO_DSP_HALL -I$(ENJ_BUILDDIR)/intro
 endif
-$(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx: \
+# A folder with a sunrise.swp holds a song in two parts (AICAflow bank
+# slots, ABI 17): the AFB is the core bank, sunrise.a.afb serves slot 1 up to
+# the swap (sunrise.swp: song ms), sunrise.b.afb slot 2 after it.
+APDS_INTRO_SWAP := $(wildcard $(APDS_INTRO_MUSIC)/sunrise.swp)
+ifneq ($(APDS_INTRO_SWAP),)
+APDS_INTRO_FILES += $(ENJ_BUILDDIR)/intro/sunrise.a.afb $(ENJ_BUILDDIR)/intro/sunrise.b.afb
+$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -DINTRO_SWAP_MS=$(strip $(shell cat $(APDS_INTRO_SWAP)))
+endif
+$(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx \
+		$(ENJ_BUILDDIR)/intro/sunrise.a.afb $(ENJ_BUILDDIR)/intro/sunrise.b.afb: \
 		$(ENJ_BUILDDIR)/intro/%: $(APDS_INTRO_MUSIC)/% FORCE
 	@mkdir -p $(@D)
 	@cmp -s $< $@ || cp $< $@

@@ -593,7 +593,8 @@ static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int d
   pvr_poly_cxt_t cxt;
   pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 64, 64, tex,
                    PVR_FILTER_BILINEAR);
-  cxt.txr.env = PVR_TXRENV_MODULATE;
+  /* The texture has no alpha: the vertex alpha goes through, into S. */
+  cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
   cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
   hdr_ctx(&cxt, PVR_LIST_TR_POLY, false, src, dst, ssel, dsel, depthcmp, false);
 }
@@ -636,6 +637,20 @@ static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c) {
   vtx_uv(x1, y0, z, 1.0f, 0.0f, c, false);
   vtx_uv(x0, y1, z, 0.0f, 1.0f, c, false);
   vtx_uv(x1, y1, z, 1.0f, 1.0f, c, true);
+}
+
+/* An octagon around (cx, cy) with inradius r, as one strip, its texture
+ * the square of side 2r: the corona's dark corners cost no fill. */
+static void octagon(float cx, float cy, float r, float z, uint32_t c) {
+  static const int8_t order[8] = {0, 1, 7, 2, 6, 3, 5, 4};
+  const float a = r * 0.41421356f; /* r tan(22.5) */
+  const float px[8] = {-a, a, r, r, a, -a, -r, -r};
+  const float py[8] = {-r, -r, -a, a, r, r, a, -a};
+  const float half = shz_divf(0.5f, r);
+  for (int i = 0; i < 8; i++) {
+    const int k = order[i];
+    vtx_uv(cx + px[k], cy + py[k], z, shz_fmaf(px[k], half, 0.5f), shz_fmaf(py[k], half, 0.5f), c, i == 7);
+  }
 }
 
 /* The fog table: entry k starts at 1/w * FOG_D = 2^(k/16) (1 + k%16 / 16),
@@ -802,6 +817,11 @@ static void camera_update(void) {
 /* ---------------------------------------------------------------- drawing */
 #define Z_SUN 0.001f
 #define SUN_R 30.0f
+/* The burn: S reaches into the land from BURN_FAR (behind it all: the sky
+ * only) to BURN_NEAR units, from bar 17 to the white, and is added twice
+ * as it grows. */
+#define BURN_FAR 1000.0f /* = 1 / Z_SUN */
+#define BURN_NEAR 4.0f
 
 static float sun_x, sun_y, glow;
 
@@ -1080,32 +1100,40 @@ static void draw_tr(void *data) {
 }
 
 static void draw_tr_body(void) {
-  const float W = (float)vid_mode->width, H = (float)vid_mode->height;
+  const float H = (float)vid_mode->height;
   const float bright = fkey(KEYS(sun_bright_keys), s.t);
   if (bright <= 0.0f || !tex_disc || !tex_corona || fade_white >= 1.0f) return;
-  const float cr = SUN_R * 3.4f, dr = SUN_R / 0.97f;
-  float x0 = sun_x - cr, x1 = sun_x + cr, y0 = sun_y - cr, y1 = sun_y + cr;
-  if (y0 > H) return;
-  x0 = shz_fmaxf(x0, 0.0f);
-  y0 = shz_fmaxf(y0, 0.0f);
-  x1 = shz_fminf(x1, W);
-  y1 = shz_fminf(y1, H);
-  const uint32_t zero = 0x00000000u;
+  /* At the climax the corona grows, and S burns into the land: the
+   * composite's depth limit comes in from the sky to BURN_NEAR, so the
+   * farthest ridges wash out in the glare first, then nearer ones. */
+  const float grow = shz_smoothstepf(s.t, T_TUTTI, T_FINAL);
+  const float burn = shz_sqrtf(shz_smoothstepf(s.t, T_BROAD, T_WHITE0));
+  const float cr = SUN_R * shz_lerpf(3.4f, 5.0f, grow), dr = SUN_R / 0.97f;
+  const float z_comp = shz_invf(BURN_FAR * shz_powf(BURN_NEAR / BURN_FAR, burn));
+  if (sun_y - cr > H) return;
   xmtrx_screen();
 
-  /* 1. S = 0 over the sun's box. */
-  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS, false);
-  quad(x0, y0, x1, y1, Z_SUN, zero);
-  /* 2. S += corona, S += disc (the core saturates to white). */
-  hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ONE, false, true, PVR_DEPTHCMP_ALWAYS);
-  quad(sun_x - cr, sun_y - cr, sun_x + cr, sun_y + cr, Z_SUN,
-       argb(1.0f, (rgb_t){1.0f * bright, 0.62f * bright, 0.36f * bright}));
-  hdr_txr(tex_disc, PVR_BLEND_ONE, PVR_BLEND_ONE, false, true, PVR_DEPTHCMP_ALWAYS);
-  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN,
-       argb(1.0f, (rgb_t){1.0f * bright * 1.3f, 0.9f * bright * 1.3f, 0.7f * bright * 1.3f}));
-  /* 3. P += S where the sky shows: the land is nearer and fails the test. */
+  /* 1. S = corona over its octagon (it covers it, so no clear), its alpha
+   *    the burn,
+   * 2. P += S where nothing nearer than z_comp is: the sky, and at the
+   *    climax the land beyond the burn's reach,
+   * 3. while burning, P += S * burn (S's alpha) once more,
+   * 4. S = disc over its square (the texture's corners are black),
+   * 5. P += S on the sky only: the land hides the disc, the burn only
+   *    lays the corona's glare on it. */
+  const rgb_t disc = {1.0f * bright * 1.3f, 0.9f * bright * 1.3f, 0.7f * bright * 1.3f};
+  hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
+  octagon(sun_x, sun_y, cr, Z_SUN, argb(burn, (rgb_t){1.0f * bright, 0.62f * bright, 0.36f * bright}));
   hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
-  quad(x0, y0, x1, y1, Z_SUN, 0xffffffffu);
+  octagon(sun_x, sun_y, cr, z_comp, 0xffffffffu);
+  if (burn > 0.0f) {
+    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+    octagon(sun_x, sun_y, cr, z_comp, 0xffffffffu);
+  }
+  hdr_txr(tex_disc, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
+  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, argb(1.0f, disc));
+  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, 0xffffffffu);
 }
 
 /* ---------------------------------------------------------------- mode */

@@ -1,21 +1,27 @@
 /* The intro: a flight at dawn over rows of the game's line landscape, timed
  * to the sunrise music (Also sprach Zarathustra, bars 1-21).
  *
- * Each row is a line like the game's terrain with a black curtain under it,
- * so nearer rows hide farther ones (hidden lines through the depth buffer).
- * A row's shape is midpoint-displaced noise plus the music: the fine AFV
- * (assets/intro/sunrise.afv, 128 bands, made by tools/afv_fine.c) at the
- * moment the camera passes over that row, so the music under the camera is
- * the music you hear and the horizon shows what comes. Low notes lie at the
- * sides, high ones in the middle, mirrored.
+ * Each row is a line like the game's terrain with a black curtain under it;
+ * the depth buffer makes every row hide what lies behind it. A row's shape
+ * is the game's midpoint-displaced noise, mountains, mesas and ridges that
+ * grow over several rows, walls at the sides, and the music in the middle:
+ * the fine AFV (assets/intro/sunrise.afv, 128 bands, tools/afv_fine.c) at
+ * the moment the camera passes over that row, low notes at the sides, high
+ * ones in the middle, mirrored.
+ *
+ * The camera starts close to the ground and weaves along the low ground
+ * between the heights. Each crescendo lifts it a little, as much as the
+ * music rises; on the strongest (bar 19, full organ) it climbs until the
+ * land lies below the horizon and the sun is in full view. The last chord
+ * turns the picture white.
  *
  * Distance comes from the PVR's fog table: rows fade into a haze whose
- * colour runs from night to dawn. The sun is built in the secondary
- * accumulation buffer (S): halos are added into S, S is put on the sky where
- * the depth test lets it (behind the ridges), then a share of S is put over
- * the whole picture (bloom), which grows until the picture is white on the
- * last chord. TR runs in presort mode while the intro runs, so the S steps
- * keep their order and their own depth tests. */
+ * colour runs from night to dawn. The sky's dawn glow and the light on the
+ * ridge tops are vertex colours. The sun itself is added up in the
+ * secondary accumulation buffer (S) in a small box, then put on the picture
+ * where the depth test lets it (the sky, not the land). TR runs in presort
+ * mode while the intro runs, so the S steps keep their order and their own
+ * depth tests. */
 #include <dc/pvr.h>
 #include <dc/video.h>
 #include <enDjinn/enj_enDjinn.h>
@@ -56,8 +62,8 @@ static const uint8_t music_afv[] = {
 #define T_BROAD 64.0f   /* bar 17: immer breiter */
 #define T_TUTTI 73.31f  /* bar 19: C major, full organ */
 #define T_FINAL 83.74f  /* bar 21: the last C */
-#define T_WHITE0 (T_FINAL - 0.8f)
-#define T_WHITE1 (T_FINAL + 0.9f)
+#define T_WHITE0 (T_FINAL - 0.3f)
+#define T_WHITE1 (T_FINAL + 1.3f)
 #define T_END (T_FINAL + 4.5f)
 
 typedef struct {
@@ -67,15 +73,13 @@ typedef struct {
 
 /* The haze the far rows fade into, and the sky at the horizon. */
 static const ckey_t fog_keys[] = {
-    {0.0f, 0x000000},     {T_CALL1, 0x02030e},  {T_CALL2, 0x120a2a},
-    {T_CALL3, 0x3a1640},  {T_BROAD, 0x8a3448},  {T_TUTTI, 0xe07848},
-    {T_FINAL, 0xffd8a8},  {T_WHITE1, 0xffffff},
+    {0.0f, 0x000000},    {T_CALL1, 0x03040f}, {T_CALL2, 0x140b2c}, {T_CALL3, 0x3c1842},
+    {T_BROAD, 0x8a3448}, {T_TUTTI, 0xd86c48}, {T_FINAL, 0xffc890},
 };
 /* The top of the sky. */
 static const ckey_t sky_keys[] = {
-    {0.0f, 0x000000},     {T_CALL2, 0x02020e},  {T_CALL3, 0x080a26},
-    {T_BROAD, 0x1c1848},  {T_TUTTI, 0x3c3878},  {T_FINAL, 0xa098c0},
-    {T_WHITE1, 0xffffff},
+    {0.0f, 0x000000},    {T_CALL2, 0x02020e}, {T_CALL3, 0x080a26},
+    {T_BROAD, 0x1c1848}, {T_TUTTI, 0x3a3678}, {T_FINAL, 0x8c88b8},
 };
 
 typedef struct {
@@ -84,23 +88,33 @@ typedef struct {
 
 /* The sun's centre below (+) or above (-) the horizon, in pixels. */
 static const fkey_t sun_keys[] = {
-    {0.0f, 90.0f},  {T_CALL1, 80.0f}, {T_CALL3, 44.0f}, {T_BROAD, 8.0f},
-    {T_TUTTI, -40.0f}, {T_FINAL, -92.0f}, {T_END, -110.0f},
+    {0.0f, 70.0f},   {T_CALL1, 60.0f}, {T_CALL3, 30.0f}, {T_BROAD, 8.0f},
+    {T_TUTTI, -15.0f}, {80.0f, -52.0f},  {T_END, -72.0f},
 };
-/* Halo strength (above 1 the halo cores saturate). */
+/* The dawn glow around the sun (sky and ridge tops). */
 static const fkey_t glow_keys[] = {
-    {0.0f, 0.0f},  {T_CALL1 - 4.0f, 0.0f}, {T_CALL1, 0.18f}, {T_CALL2, 0.35f},
-    {T_CALL3, 0.6f}, {T_BROAD, 0.9f}, {T_TUTTI, 1.25f}, {T_FINAL, 2.4f},
-    {T_WHITE1, 4.0f},
+    {0.0f, 0.0f},    {12.0f, 0.0f},     {T_CALL1, 0.15f}, {T_CALL2, 0.3f},
+    {T_CALL3, 0.5f}, {T_BROAD, 0.75f},  {T_TUTTI, 1.0f},  {80.0f, 1.3f},
+    {T_FINAL, 1.9f}, {T_WHITE1, 3.0f},
 };
-/* Share of S put over the whole picture (bloom over the land). */
-static const fkey_t bloom_keys[] = {
-    {0.0f, 0.0f},  {T_BROAD - 4.0f, 0.0f}, {T_TUTTI, 0.22f},
-    {T_FINAL, 0.6f}, {T_WHITE1, 1.0f},
+/* The sun's own brightness in S. */
+static const fkey_t sun_bright_keys[] = {
+    {0.0f, 0.0f}, {12.0f, 0.0f}, {T_CALL2, 0.5f}, {T_BROAD, 0.9f}, {T_TUTTI, 1.2f},
+    {T_FINAL, 1.8f},
 };
-/* How far the halos reach, as a factor on their radii. */
-static const fkey_t reach_keys[] = {
-    {0.0f, 1.0f}, {T_TUTTI, 1.15f}, {T_FINAL, 1.6f}, {T_WHITE1, 3.0f},
+/* What the land is made of, by the time the camera passes a row:
+ * noise amplitude, how high and how often the mountains come, side walls. */
+static const fkey_t noise_keys[] = {
+    {0.0f, 0.22f}, {T_CALL1, 0.3f}, {T_CALL2, 0.42f}, {T_CALL3, 0.55f}, {T_BROAD, 0.6f},
+};
+static const fkey_t mount_h_keys[] = {
+    {0.0f, 0.9f}, {T_CALL1, 1.3f}, {T_CALL2, 1.9f}, {T_CALL3, 2.6f}, {T_BROAD, 3.0f},
+};
+static const fkey_t mount_p_keys[] = {
+    {0.0f, 0.30f}, {T_CALL2, 0.45f}, {T_CALL3, 0.6f}, {T_TUTTI, 0.6f}, {80.0f, 0.25f},
+};
+static const fkey_t wall_keys[] = {
+    {0.0f, 0.6f}, {T_CALL2, 1.4f}, {T_CALL3, 2.2f}, {T_BROAD, 2.6f},
 };
 
 #define KEYS(k) (k), (int)(sizeof(k) / sizeof((k)[0]))
@@ -142,87 +156,27 @@ static rgb_t key_rgb(const ckey_t *k, int n, float t) {
   return c;
 }
 
+static inline float clamp01(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
+static inline float smooth01(float u) {
+  u = clamp01(u);
+  return u * u * (3.0f - 2.0f * u);
+}
+
+/* The frame's fade: out of black at the start, into white at the end. */
+static float fade_dark, fade_white;
+
 static uint32_t argb(float a, rgb_t c) {
   float v[4] = {a, c.r, c.g, c.b};
   uint32_t out = 0;
   for (int i = 0; i < 4; i++) {
-    float x = v[i] < 0.0f ? 0.0f : v[i] > 1.0f ? 1.0f : v[i];
-    out = (out << 8) | (uint32_t)(x * 255.0f + 0.5f);
+    float x = v[i];
+    if (i) x = x * (1.0f - fade_dark) * (1.0f - fade_white) + fade_white;
+    out = (out << 8) | (uint32_t)(clamp01(x) * 255.0f + 0.5f);
   }
   return out;
 }
 
-/* ---------------------------------------------------------------- camera
- * Rows are ROW_D apart in z. The camera flies at V0 rows a second and slows
- * to V1 over the broadening bars. */
-#define V0 6.0f
-#define V1 1.4f
-#define T_SLOW0 T_BROAD
-#define T_SLOW1 (T_FINAL - 2.0f)
-
-static float cam_z(float t) {
-  if (t < T_SLOW0) return V0 * t;
-  const float z0 = V0 * T_SLOW0, span = T_SLOW1 - T_SLOW0;
-  if (t < T_SLOW1) {
-    float u = t - T_SLOW0;
-    return z0 + V0 * u + (V1 - V0) * u * u / (2.0f * span);
-  }
-  return z0 + (V0 + V1) * 0.5f * span + V1 * (t - T_SLOW1);
-}
-
-/* The time the camera is at z (cam_z rises). */
-static float cam_time(float z) {
-  float lo = 0.0f, hi = 200.0f;
-  if (z <= 0.0f) return z / V0;
-  for (int i = 0; i < 30; i++) {
-    float mid = (lo + hi) * 0.5f;
-    if (cam_z(mid) < z) lo = mid;
-    else hi = mid;
-  }
-  return (lo + hi) * 0.5f;
-}
-
-/* ---------------------------------------------------------------- view */
-#define FOCAL 320.0f      /* pixels per unit at depth 1 */
-#define HORIZON_Y 176.0f  /* the horizon's screen row */
-#define CAM_H 2.8f        /* the camera's height above the ground */
-#define H_MAX 1.9f        /* the highest peak, below the camera */
-#define ROW_D 1.0f
-#define ROWS 48           /* rows alive at once */
-#define Z_DROP 0.9f       /* a row this close is below the screen: dropped */
-#define Z_NOW 3.0f        /* the row this far ahead sounds now */
-#define LINE_ARGB 0xff10d040u
-/* Depths (1/w): the PVR clears to 0.0001 (KOS's zclip); the sky lies just
- * in front of that, the sun between the sky and the farthest land. */
-#define Z_SKY 0.0002f
-
-/* A row's height profile over x in [-XMAX, XMAX], DX apart. */
-#define NP 1025
-#define DX 0.1f
-#define XMAX (DX * (float)(NP / 2))
-#define XM_DATA 12.0f   /* the music spans |x| <= XM_DATA */
-#define A_NOISE 0.32f
-#define A_MUSIC 1.5f
-
-typedef struct {
-  int index; /* row number: world z = index * ROW_D */
-  float h[NP];
-} row_t;
-
-static row_t rows[ROWS];
-static float noise[NP], fresh[NP];
-static int next_row;    /* the next row number to make */
-
-static float frand(void) { return (float)rand() / (float)RAND_MAX * 2.0f - 1.0f; }
-
-static void displace(float *p, int l, int r, float rough) {
-  if (l + 1 >= r) return;
-  int m = (l + r) >> 1;
-  p[m] = (p[l] + p[r]) * 0.5f + frand() * rough;
-  displace(p, l, m, rough * 0.55f);
-  displace(p, m, r, rough * 0.55f);
-}
-
+/* ---------------------------------------------------------------- music */
 /* AFV: 12-byte header, then frames of `bands` bytes at `rate` a second. */
 static int afv_bands, afv_rate, afv_frames;
 static const uint8_t *afv_data;
@@ -261,28 +215,253 @@ static void music_at(float t, float dt, float *out) {
   }
 }
 
+/* ---------------------------------------------------------------- climb
+ * The camera's height: a step up for each crescendo, as big as the music's
+ * rise into it, found in the AFV's loudness (RMS over the bands, smoothed
+ * over a second). The strongest one is the sunrise: a long climb to
+ * H_TOP. */
+#define H_START 0.75f
+#define CLIMB_SUM 1.9f  /* all steps before the sunrise together */
+#define H_TOP 7.5f
+#define T_RISE0 (T_TUTTI - 0.3f)
+#define T_RISE1 (T_TUTTI + 6.5f)
+#define MAX_STEPS 24
+
+static struct {
+  float t0, t1, h;
+} steps[MAX_STEPS];
+static int step_count;
+
+static void climb_setup(void) {
+  static float loud[6000];
+  int n = afv_frames < 6000 ? afv_frames : 6000;
+  float top = 0.0f;
+  for (int f = 0; f < n; f++) {
+    const uint8_t *v = afv_data + f * afv_bands;
+    float e = 0.0f;
+    for (int b = 0; b < afv_bands; b++) e += (float)v[b] * (float)v[b];
+    loud[f] = sqrtf(e / (float)afv_bands);
+  }
+  /* Running mean over +-30 frames. */
+  static float sm[6000];
+  float sum = 0.0f;
+  int lo = 0, hi = -1;
+  for (int f = 0; f < n; f++) {
+    while (hi < f + 30 && hi + 1 < n) sum += loud[++hi];
+    while (lo < f - 30) sum -= loud[lo++];
+    sm[f] = sum / (float)(hi - lo + 1);
+    if (sm[f] > top) top = sm[f];
+  }
+  /* Peaks: the highest point within 2 s either way, above a fifth of the
+   * loudest. A step rises from the quietest point since the last peak. */
+  float strength[MAX_STEPS], total = 0.0f;
+  int strongest = -1, last = 0;
+  step_count = 0;
+  for (int f = 1; f < n - 1 && step_count < MAX_STEPS; f++) {
+    if (sm[f] < 0.2f * top) continue;
+    bool peak = true;
+    for (int g = f - 120; g <= f + 120 && peak; g++)
+      if (g >= 0 && g < n && g != f && (sm[g] > sm[f] || (sm[g] == sm[f] && g < f))) peak = false;
+    if (!peak) continue;
+    int low = last;
+    for (int g = last; g < f; g++)
+      if (sm[g] < sm[low]) low = g;
+    float s = (sm[f] - sm[low]) / top;
+    steps[step_count].t0 = (float)low / (float)afv_rate;
+    steps[step_count].t1 = (float)f / (float)afv_rate;
+    strength[step_count] = s;
+    if (strongest < 0 || sm[f] > sm[(int)(steps[strongest].t1 * (float)afv_rate)]) strongest = step_count;
+    step_count++;
+    last = f;
+  }
+  for (int i = 0; i < step_count && i < strongest; i++) total += strength[i];
+  float h = H_START;
+  for (int i = 0; i < step_count; i++) {
+    if (i < strongest) {
+      steps[i].h = total > 0.0f ? CLIMB_SUM * strength[i] / total : 0.0f;
+      h += steps[i].h;
+    } else if (i == strongest) {
+      steps[i].t0 = steps[i].t1 - 0.6f;
+      steps[i].t1 = steps[i].t0 + (T_RISE1 - T_RISE0);
+      steps[i].h = H_TOP - h;
+    } else {
+      steps[i].h = 0.0f;
+    }
+    printf("intro: crescendo %d %d..%d ms strength %d%% step %d mm%s\n", i,
+           (int)(steps[i].t0 * 1000.0f), (int)(steps[i].t1 * 1000.0f),
+           (int)(strength[i] * 100.0f), (int)(steps[i].h * 1000.0f), i == strongest ? " (sunrise)" : "");
+  }
+}
+
+static float climb(float t) {
+  float h = H_START;
+  for (int i = 0; i < step_count; i++) h += steps[i].h * smooth01((t - steps[i].t0) / (steps[i].t1 - steps[i].t0));
+  return h;
+}
+
+/* ---------------------------------------------------------------- camera
+ * Rows are ROW_D apart in z. The camera flies at V0 rows a second and slows
+ * to V1 from the broadening bars. */
+#define V0 6.0f
+#define V1 2.0f
+#define T_SLOW0 T_BROAD
+#define T_SLOW1 (T_TUTTI + 4.0f)
+
+static float cam_z(float t) {
+  if (t < T_SLOW0) return V0 * t;
+  const float z0 = V0 * T_SLOW0, span = T_SLOW1 - T_SLOW0;
+  if (t < T_SLOW1) {
+    float u = t - T_SLOW0;
+    return z0 + V0 * u + (V1 - V0) * u * u / (2.0f * span);
+  }
+  return z0 + (V0 + V1) * 0.5f * span + V1 * (t - T_SLOW1);
+}
+
+/* The time the camera is at z (cam_z rises). */
+static float cam_time(float z) {
+  float lo = 0.0f, hi = 200.0f;
+  if (z <= 0.0f) return z / V0;
+  for (int i = 0; i < 30; i++) {
+    float mid = (lo + hi) * 0.5f;
+    if (cam_z(mid) < z) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) * 0.5f;
+}
+
+/* ---------------------------------------------------------------- land */
+#define FOCAL 320.0f      /* pixels per unit at depth 1 */
+#define HORIZON_Y 200.0f  /* the horizon's screen row */
+#define H_MAX 4.2f        /* the highest peak */
+#define ROW_D 1.0f
+#define ROWS 48           /* rows alive at once */
+#define Z_DROP 0.35f      /* a row this close is dropped */
+#define Z_NOW 2.0f        /* the row this far ahead sounds now */
+#define CLEARANCE 0.45f   /* the camera's least height over the land ahead */
+#define LINE_RGB ((rgb_t){0.06f, 0.82f, 0.25f})
+/* Depths (1/w): the PVR clears to 0.0001 (KOS's zclip); the sky lies just
+ * in front of that, the sun (Z_SUN) between the sky and the farthest land. */
+#define Z_SKY 0.0002f
+
+/* A row's height profile over x in [-XMAX, XMAX], DX apart. */
+#define NP 2049
+#define DX 0.05f
+#define XMAX (DX * (float)(NP / 2))
+#define XM_DATA 10.0f   /* the music spans |x| <= XM_DATA */
+#define A_MUSIC 2.1f
+#define FLIGHT_X_MAX 14.0f  /* the camera's path keeps |x| below this */
+
+typedef struct {
+  int index;    /* row number: world z = index * ROW_D */
+  float path_x; /* where the camera passes this row */
+  float h[NP];
+} row_t;
+
+static row_t rows[ROWS];
+static float noise[NP], fresh[NP];
+static int next_row;      /* the next row number to make */
+static float last_path_x; /* path_x of the newest row */
+
+static float frand(void) { return (float)rand() / (float)RAND_MAX * 2.0f - 1.0f; }
+
+static void displace(float *p, int l, int r, float rough) {
+  if (l + 1 >= r) return;
+  int m = (l + r) >> 1;
+  p[m] = (p[l] + p[r]) * 0.5f + frand() * rough;
+  displace(p, l, m, rough * 0.56f);
+  displace(p, m, r, rough * 0.56f);
+}
+
+/* Mountains, mesas and ridges: bumps that rise and fall over several rows. */
+enum { PEAK, MESA, RIDGE, DOUBLE };
+typedef struct {
+  float x, z, rx, rz, h;
+  int kind;
+} feature_t;
+#define FEATURES 64
+static feature_t features[FEATURES];
+static int feature_count;
+
+static void feature_spawn(int index, float t) {
+  if (feature_count >= FEATURES) return;
+  feature_t *f = &features[feature_count++];
+  int r = rand() % 10;
+  f->kind = r < 4 ? PEAK : r < 6 ? MESA : r < 8 ? RIDGE : DOUBLE;
+  f->h = fkey(KEYS(mount_h_keys), t) * (0.45f + 0.55f * (frand() * 0.5f + 0.5f));
+  f->rx = 0.8f + 2.6f * (frand() * 0.5f + 0.5f);
+  f->rz = 1.2f + 2.5f * (frand() * 0.5f + 0.5f);
+  if (f->kind == RIDGE) {
+    f->rz *= 3.0f;
+    f->rx *= 0.6f;
+  }
+  if (f->kind == MESA) f->h *= 0.6f;
+  /* Most near the flight path, some far out for the skyline. */
+  f->x = rand() % 10 < 7 ? frand() * 16.0f : frand() * 44.0f;
+  f->z = (float)index + 2.0f * f->rz;
+}
+
+static float feature_shape(const feature_t *f, float x) {
+  float u = fabsf(x - f->x) / f->rx;
+  switch (f->kind) {
+    case MESA:
+      return smooth01((1.15f - u) * 4.0f);
+    case DOUBLE: {
+      float a = fabsf(x - f->x + 0.6f * f->rx) / (0.55f * f->rx);
+      float b = fabsf(x - f->x - 0.6f * f->rx) / (0.45f * f->rx);
+      float pa = a < 1.0f ? (1.0f - a) * (1.0f - a) : 0.0f, pb = b < 1.0f ? 0.8f * (1.0f - b) * (1.0f - b) : 0.0f;
+      return pa > pb ? pa : pb;
+    }
+    default:
+      return u < 1.0f ? (1.0f - u) * sqrtf(1.0f - u) : 0.0f;
+  }
+}
+
 static void row_make(row_t *row, int index) {
   static float bands[256];
   row->index = index;
+  const float t = cam_time((float)index * ROW_D - Z_NOW);
+  const float tc = t < 0.0f ? 0.0f : t;
+
   /* Noise that runs on from the row before (AR(1)), so ridges continue. */
   fresh[0] = frand();
   fresh[NP - 1] = frand();
-  displace(fresh, 0, NP - 1, 0.9f);
+  displace(fresh, 0, NP - 1, 1.0f);
   for (int i = 0; i < NP; i++) noise[i] = noise[i] * 0.8f + fresh[i] * 0.6f;
+  const float a_noise = fkey(KEYS(noise_keys), tc), wall = fkey(KEYS(wall_keys), tc);
 
-  float t = cam_time((float)index * ROW_D - Z_NOW);
   float dt = cam_time((float)index * ROW_D - Z_NOW + ROW_D * 0.5f) -
              cam_time((float)index * ROW_D - Z_NOW - ROW_D * 0.5f);
   bool sound = t >= 0.0f && afv_bands > 1;
   if (sound) music_at(t, dt, bands);
 
+  if (frand() * 0.5f + 0.5f < fkey(KEYS(mount_p_keys), tc)) feature_spawn(index, tc);
+  /* Each feature's weight on this row; drop the ones behind. */
+  float fw[FEATURES];
+  for (int k = 0; k < feature_count; k++) {
+    float d = ((float)index - features[k].z) / features[k].rz;
+    if (d > 2.5f) {
+      features[k--] = features[--feature_count];
+      continue;
+    }
+    fw[k] = features[k].h * expf(-d * d);
+  }
+
   for (int i = 0; i < NP; i++) {
     float x = -XMAX + DX * (float)i, ax = fabsf(x);
-    float h = 0.24f + A_NOISE * noise[i];
+    float h = 0.18f + a_noise * (noise[i] + 0.35f);
     if (h < 0.02f) h = 0.02f;
+    /* Walls far out at the sides. */
+    if (ax > 16.0f) {
+      float w = (ax - 16.0f) / 26.0f;
+      h += wall * (w > 1.0f ? 1.0f : w * w);
+    }
+    for (int k = 0; k < feature_count; k++) {
+      if (fw[k] < 0.02f || fabsf(x - features[k].x) > 1.5f * features[k].rx) continue;
+      h += fw[k] * feature_shape(&features[k], x) * (1.0f + 0.25f * noise[i]);
+    }
     if (sound) {
       /* Low bands at |x| = 0.85 XM_DATA, high in the middle; past the low
-       * end the lowest band tapers out over 0.4 XM_DATA. */
+       * end the lowest band tapers out. */
       float u = ax / (0.85f * XM_DATA), m;
       if (u <= 1.0f) {
         float pos = (1.0f - u) * (float)(afv_bands - 1);
@@ -293,54 +472,100 @@ static void row_make(row_t *row, int index) {
         float taper = 1.0f - (u - 1.0f) / 0.47f;
         m = taper > 0.0f ? bands[0] * taper * taper : 0.0f;
       }
-      h += A_MUSIC * m * sqrtf(m);
+      h += A_MUSIC * m * sqrtf(sqrtf(m));
     }
     row->h[i] = h > H_MAX ? H_MAX : h;
   }
+
+  /* The path: the lowest ground within reach of the last row's path. */
+  {
+    const int reach = (int)(0.5f / DX), half = (int)(0.4f / DX);
+    int c = (int)((last_path_x + XMAX) / DX + 0.5f), best = c;
+    float best_cost = 1e9f;
+    for (int i = c - reach; i <= c + reach; i += 2) {
+      if (i - half < 0 || i + half >= NP) continue;
+      float x = -XMAX + DX * (float)i;
+      if (fabsf(x) > FLIGHT_X_MAX) continue;
+      float hi = 0.0f;
+      for (int j = i - half; j <= i + half; j += 2)
+        if (row->h[j] > hi) hi = row->h[j];
+      float cost = hi + 0.01f * fabsf(x) + 0.05f * fabsf(x - last_path_x);
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = i;
+      }
+    }
+    row->path_x = last_path_x = -XMAX + DX * (float)best;
+  }
+}
+
+static float row_height_at(const row_t *row, float x) {
+  float f = (x + XMAX) / DX;
+  int i = (int)f;
+  if (i < 0) return row->h[0];
+  if (i >= NP - 1) return row->h[NP - 1];
+  float u = f - (float)i;
+  return row->h[i] * (1.0f - u) + row->h[i + 1] * u;
 }
 
 /* ---------------------------------------------------------------- PVR */
 static float xs; /* ENJ_XSCALE as a float */
 
-static void hdr_col(pvr_list_t list, bool fog, int src, int dst, bool ssel, bool dsel,
+static void hdr_ctx(pvr_poly_cxt_t *cxt, pvr_list_t list, bool fog, int src, int dst, bool ssel, bool dsel,
                     int depthcmp, bool zwrite) {
-  pvr_poly_cxt_t cxt;
-  pvr_poly_cxt_col(&cxt, list);
-  cxt.gen.culling = PVR_CULLING_NONE;
-  cxt.gen.shading = PVR_SHADE_GOURAUD;
-  cxt.gen.fog_type = fog ? PVR_FOG_TABLE : PVR_FOG_DISABLE;
+  cxt->gen.culling = PVR_CULLING_NONE;
+  cxt->gen.shading = PVR_SHADE_GOURAUD;
+  cxt->gen.fog_type = fog ? PVR_FOG_TABLE : PVR_FOG_DISABLE;
   if (list != PVR_LIST_OP_POLY) {
-    cxt.gen.alpha = PVR_ALPHA_ENABLE;
-    cxt.blend.src = src;
-    cxt.blend.dst = dst;
-    cxt.blend.src_enable = ssel;
-    cxt.blend.dst_enable = dsel;
+    cxt->gen.alpha = PVR_ALPHA_ENABLE;
+    cxt->blend.src = src;
+    cxt->blend.dst = dst;
+    cxt->blend.src_enable = ssel ? PVR_BLEND_ENABLE : PVR_BLEND_DISABLE;
+    cxt->blend.dst_enable = dsel ? PVR_BLEND_ENABLE : PVR_BLEND_DISABLE;
   }
-  cxt.depth.comparison = depthcmp;
-  cxt.depth.write = zwrite;
+  cxt->depth.comparison = depthcmp;
+  cxt->depth.write = zwrite ? PVR_DEPTHWRITE_ENABLE : PVR_DEPTHWRITE_DISABLE;
   pvr_poly_hdr_t *hdr = (pvr_poly_hdr_t *)pvr_dr_target();
-  pvr_poly_compile(hdr, &cxt);
+  pvr_poly_compile(hdr, cxt);
   pvr_dr_commit(hdr);
 }
 
-static inline void vtx(float x, float y, float z, uint32_t c, bool eol) {
-  pvr_vertex_t *v = (pvr_vertex_t *)pvr_dr_target();
-  v->flags = eol ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-  v->x = x * xs;
-  v->y = y;
-  v->z = z;
-  v->u = v->v = 0.0f;
-  v->argb = c;
-  v->oargb = 0;
-  pvr_dr_commit(v);
+static void hdr_col(pvr_list_t list, bool fog, int src, int dst, bool ssel, bool dsel, int depthcmp,
+                    bool zwrite) {
+  pvr_poly_cxt_t cxt;
+  pvr_poly_cxt_col(&cxt, list);
+  hdr_ctx(&cxt, list, fog, src, dst, ssel, dsel, depthcmp, zwrite);
 }
 
-/* Screen corners as x0,y0 .. x1,y1, one colour per edge (top, bottom). */
-static void quad(float x0, float y0, float x1, float y1, float z, uint32_t top, uint32_t bottom) {
-  vtx(x0, y0, z, top, false);
-  vtx(x1, y0, z, top, false);
-  vtx(x0, y1, z, bottom, false);
-  vtx(x1, y1, z, bottom, true);
+static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int depthcmp) {
+  pvr_poly_cxt_t cxt;
+  pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 64, 64, tex,
+                   PVR_FILTER_BILINEAR);
+  cxt.txr.env = PVR_TXRENV_MODULATE;
+  cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
+  hdr_ctx(&cxt, PVR_LIST_TR_POLY, false, src, dst, ssel, dsel, depthcmp, false);
+}
+
+static inline void vtx_uv(float x, float y, float z, float u, float v, uint32_t c, bool eol) {
+  pvr_vertex_t *p = (pvr_vertex_t *)pvr_dr_target();
+  p->flags = eol ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+  p->x = x * xs;
+  p->y = y;
+  p->z = z;
+  p->u = u;
+  p->v = v;
+  p->argb = c;
+  p->oargb = 0;
+  pvr_dr_commit(p);
+}
+
+static inline void vtx(float x, float y, float z, uint32_t c, bool eol) { vtx_uv(x, y, z, 0.0f, 0.0f, c, eol); }
+
+static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c) {
+  vtx_uv(x0, y0, z, 0.0f, 0.0f, c, false);
+  vtx_uv(x1, y0, z, 1.0f, 0.0f, c, false);
+  vtx_uv(x0, y1, z, 0.0f, 1.0f, c, false);
+  vtx_uv(x1, y1, z, 1.0f, 1.0f, c, true);
 }
 
 /* The fog table: entry k starts at 1/w * FOG_D = 2^(k/16) (1 + k%16 / 16),
@@ -351,13 +576,39 @@ static void fog_setup(void) {
   for (int k = 0; k <= 128; k++) {
     float zs = k == 128 ? 256.0f : ldexpf(1.0f + (float)(k & 15) / 16.0f, k >> 4);
     float dist = FOG_D / zs;
-    float u = (dist - 7.0f) / (FOG_D - 4.0f - 7.0f);
-    u = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
-    table[k] = u * u * (3.0f - 2.0f * u);
+    table[k] = smooth01((dist - 6.0f) / (FOG_D - 4.0f - 6.0f));
   }
   pvr_fog_table_color(1.0f, 0.0f, 0.0f, 0.0f);
   pvr_fog_far_depth(FOG_D);
   pvr_fog_table_custom(table);
+}
+
+/* Radial 64x64 RGB565 greys, dithered: a soft-edged disc and a corona. */
+static pvr_ptr_t tex_disc, tex_corona;
+
+static pvr_ptr_t make_tex(bool disc) {
+  static uint16_t px[64 * 64];
+  static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  for (int y = 0; y < 64; y++) {
+    for (int x = 0; x < 64; x++) {
+      float dx = ((float)x + 0.5f) / 32.0f - 1.0f, dy = ((float)y + 0.5f) / 32.0f - 1.0f;
+      float r = sqrtf(dx * dx + dy * dy), v;
+      if (disc) {
+        v = smooth01((0.97f - r) / 0.12f);
+      } else {
+        float u = clamp01(1.0f - r);
+        v = u * u * u * 0.85f + u * 0.15f;
+      }
+      float d = ((float)bayer[y & 3][x & 3] + 0.5f) / 16.0f;
+      int r5 = (int)(v * 31.0f + d), g6 = (int)(v * 63.0f + d);
+      r5 = r5 > 31 ? 31 : r5;
+      g6 = g6 > 63 ? 63 : g6;
+      px[y * 64 + x] = (uint16_t)((r5 << 11) | (g6 << 5) | r5);
+    }
+  }
+  pvr_ptr_t p = pvr_mem_malloc(sizeof(px));
+  if (p) pvr_txr_load(px, p, sizeof(px));
+  return p;
 }
 
 /* ---------------------------------------------------------------- state */
@@ -370,14 +621,12 @@ static struct {
   uint32_t start_tick;
   bool music_ok;
   uint64_t clock0_ms;
-  float t; /* music time, seconds */
+  float t;              /* music time, seconds */
+  float cam_x, cam_h;   /* camera: sideways and height */
   int frames, late_frames;
-  uint64_t last_frame_ns;
   float worst_build_ms, worst_render_ms;
   int print_second;
 } s;
-
-static float cos_tab[33], sin_tab[33];
 
 static int music_start(void) {
   afx_dsp_program_t program;
@@ -419,17 +668,19 @@ static void music_end(void) {
 
 static void intro_start(void) {
   xs = (float)ENJ_XSCALE;
-  for (int i = 0; i <= 32; i++) {
-    float a = (float)i * (6.2831853f / 32.0f);
-    cos_tab[i] = cosf(a);
-    sin_tab[i] = sinf(a);
-  }
   afv_open();
+  climb_setup();
   srand(1896);
   for (int i = 0; i < NP; i++) noise[i] = 0.0f;
   next_row = 0;
+  last_path_x = 0.0f;
+  feature_count = 0;
   for (int i = 0; i < ROWS; i++) row_make(&rows[i], next_row++);
+  s.cam_x = rows[0].path_x;
+  s.cam_h = H_START;
   fog_setup();
+  tex_disc = make_tex(true);
+  tex_corona = make_tex(false);
   int r = music_start();
   s.music_ok = r == 0;
   s.clock0_ms = timer_ms_gettime64();
@@ -438,144 +689,164 @@ static void intro_start(void) {
   s.started = true;
 }
 
+/* The camera follows the path a little ahead, and keeps above the land in
+ * front of it. */
+static void camera_update(void) {
+  const float camz = cam_z(s.t);
+  float target_x = s.cam_x, ground = 0.0f;
+  for (int r = 0; r < ROWS; r++) {
+    float zc = (float)rows[r].index * ROW_D - camz;
+    if (zc >= 2.0f && zc < 3.0f) target_x = rows[r].path_x;
+    if (zc >= Z_DROP && zc < 2.5f) {
+      for (float dx = -0.3f; dx <= 0.31f; dx += 0.15f) {
+        float h = row_height_at(&rows[r], s.cam_x + dx);
+        if (h > ground) ground = h;
+      }
+    }
+  }
+  s.cam_x += (target_x - s.cam_x) * 0.06f;
+  float want = climb(s.t), floor_h = ground + CLEARANCE;
+  if (want < floor_h) want = floor_h;
+  s.cam_h += (want - s.cam_h) * (want > s.cam_h ? 0.12f : 0.03f);
+  if (s.cam_h < ground + 0.2f) s.cam_h = ground + 0.2f;
+}
+
 /* ---------------------------------------------------------------- drawing */
+#define Z_SUN 0.001f
+#define SUN_R 30.0f
+
+static float sun_x, sun_y, glow;
+
+/* The dawn glow at a screen point. */
+static rgb_t glow_at(float x, float y) {
+  float dx = x - sun_x, dy = y - sun_y, d2 = dx * dx + dy * dy;
+  float a = glow * 0.55f / (1.0f + d2 * (1.0f / (70.0f * 70.0f)));
+  float b = glow * 0.45f / (1.0f + d2 * (1.0f / (230.0f * 230.0f)));
+  return (rgb_t){a * 1.0f + b * 1.0f, a * 0.8f + b * 0.45f, a * 0.55f + b * 0.3f};
+}
+
 static void draw_op(void *data) {
   (void)data;
   const float t = s.t, W = (float)vid_mode->width, H = (float)vid_mode->height, CX = W * 0.5f;
-  if (t >= T_WHITE1) {
-    hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_ALWAYS, true);
-    quad(0.0f, 0.0f, W, H, Z_SKY, 0xffffffffu, 0xffffffffu);
-    return;
-  }
   rgb_t fog = key_rgb(KEYS(fog_keys), t), top = key_rgb(KEYS(sky_keys), t);
-  pvr_fog_table_color(1.0f, fog.r, fog.g, fog.b);
+  {
+    uint32_t f = argb(1.0f, fog);
+    pvr_fog_table_color(1.0f, (float)((f >> 16) & 255) / 255.0f, (float)((f >> 8) & 255) / 255.0f,
+                        (float)(f & 255) / 255.0f);
+  }
+  const float ch = s.cam_h, cx = s.cam_x;
 
-  /* Sky, behind everything, no fog. */
+  /* Sky, behind everything, no fog: the gradient plus the glow, as a grid. */
   hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
-  quad(0.0f, 0.0f, W, HORIZON_Y, Z_SKY, argb(1.0f, top), argb(1.0f, fog));
-  quad(0.0f, HORIZON_Y, W, H, Z_SKY, argb(1.0f, fog), argb(1.0f, fog));
+  /* GY bands down to the horizon, one more from there to the bottom. */
+  enum { GX = 24, GY = 10 };
+  for (int j = 0; j <= GY; j++) {
+    for (int i = 0; i <= GX; i++) {
+      float x = W * (float)i / (float)GX;
+      for (int e = 0; e < 2; e++) {
+        int row = j + e;
+        float y = row <= GY ? HORIZON_Y * (float)row / (float)GY : H;
+        float m = y < HORIZON_Y ? (y / HORIZON_Y) * (y / HORIZON_Y) : 1.0f;
+        rgb_t g = glow_at(x, y);
+        rgb_t c = {top.r + (fog.r - top.r) * m + g.r, top.g + (fog.g - top.g) * m + g.g,
+                   top.b + (fog.b - top.b) * m + g.b};
+        vtx(x, y, Z_SKY, argb(1.0f, c), i == GX && e);
+      }
+    }
+  }
 
   /* Ground, rows' curtains and lines: one header, fog from the table. */
   hdr_col(PVR_LIST_OP_POLY, true, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   {
-    const float zn = 0.8f, zf = FOG_D + 10.0f, sn = FOCAL / zn, sf = FOCAL / zf;
-    const float xn = (CX + 8.0f) / sn, xf = (CX + 8.0f) / sf;
-    vtx(CX - xf * sf, HORIZON_Y + CAM_H * sf, 1.0f / zf, 0xff000000u, false);
-    vtx(CX + xf * sf, HORIZON_Y + CAM_H * sf, 1.0f / zf, 0xff000000u, false);
-    vtx(CX - xn * sn, HORIZON_Y + CAM_H * sn, 1.0f / zn, 0xff000000u, false);
-    vtx(CX + xn * sn, HORIZON_Y + CAM_H * sn, 1.0f / zn, 0xff000000u, true);
+    const float zn = 0.3f, zf = FOG_D + 10.0f, sn = FOCAL / zn, sf = FOCAL / zf;
+    const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
+    vtx(-8.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(W + 8.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(-8.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, false);
+    vtx(W + 8.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, true);
   }
 
   const float camz = cam_z(t);
   static float px[NP], py[NP];
+  static uint32_t ctop[NP], cline[NP];
+  const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
   for (int r = 0; r < ROWS; r++) {
     const row_t *row = &rows[r];
     const float zc = (float)row->index * ROW_D - camz;
     if (zc < Z_DROP) continue;
     const float k = FOCAL / zc, iw = 1.0f / zc;
-    const float ground = HORIZON_Y + CAM_H * k;
-    if (HORIZON_Y + (CAM_H - H_MAX) * k > H + 4.0f) continue;
-    /* Samples about 8 pixels apart on a power-of-two grid of the profile. */
+    const float ground = HORIZON_Y + ch * k;
+    /* Samples about 8 pixels apart on a power-of-two grid of the profile,
+     * around the camera. */
     int step = 1;
-    while (step < 256 && DX * (float)(step * 2) * k <= 10.0f) step <<= 1;
+    while (step < 512 && DX * (float)(step * 2) * k <= 10.0f) step <<= 1;
     const float span = (CX + 12.0f) / k;
+    int c = (int)((cx + XMAX) / DX + 0.5f);
+    c = (c / step) * step;
     int m = (int)(span / (DX * (float)step)) + 1;
-    const int c = NP / 2;
-    if (m * step > c) m = c / step;
+    int j0 = -m, j1 = m;
+    if (c + j0 * step < 0) j0 = -(c / step);
+    if (c + j1 * step > NP - 1) j1 = (NP - 1 - c) / step;
     int n = 0;
-    for (int j = -m; j <= m; j++) {
+    float ymin = 1e9f;
+    for (int j = j0; j <= j1; j++) {
       int i = c + j * step;
-      px[n] = CX + k * (DX * (float)(j * step));
-      py[n] = HORIZON_Y + k * (CAM_H - row->h[i]);
+      float x = -XMAX + DX * (float)i;
+      px[n] = CX + k * (x - cx);
+      py[n] = HORIZON_Y + k * (ch - row->h[i]);
+      if (py[n] < ymin) ymin = py[n];
+      rgb_t g = glow_at(px[n], py[n]);
+      ctop[n] = argb(1.0f, (rgb_t){g.r * 0.45f, g.g * 0.45f, g.b * 0.45f});
+      rgb_t l = LINE_RGB;
+      cline[n] = argb(1.0f, (rgb_t){l.r + g.r * 0.6f, l.g + g.g * 0.6f, l.b + g.b * 0.6f});
       n++;
     }
-    if (n < 2) continue;
-    /* Curtain: black from the line down to the ground. */
+    if (n < 2 || ymin > H + 4.0f) continue;
+    /* Curtain: from the line down to the ground. */
     for (int j = 0; j < n; j++) {
-      vtx(px[j], py[j], iw, 0xff000000u, false);
-      vtx(px[j], ground, iw, 0xff000000u, j == n - 1);
+      vtx(px[j], py[j], iw, ctop[j], false);
+      vtx(px[j], ground, iw, black, j == n - 1);
     }
     /* Line, a little nearer than its curtain. */
-    const float hw = 0.55f + 1.4f / zc, lz = iw * 1.004f;
+    const float hw = 0.55f + 1.2f / zc, lz = iw * 1.004f;
     for (int j = 0; j < n; j++) {
       int a = j > 0 ? j - 1 : j, b = j < n - 1 ? j + 1 : j;
       float dx = px[b] - px[a], dy = py[b] - py[a];
       float inv = 1.0f / sqrtf(dx * dx + dy * dy + 1e-6f);
       float nx = -dy * inv * hw, ny = dx * inv * hw;
-      vtx(px[j] + nx, py[j] + ny, lz, LINE_ARGB, false);
-      vtx(px[j] - nx, py[j] - ny, lz, LINE_ARGB, j == n - 1);
+      vtx(px[j] + nx, py[j] + ny, lz, cline[j], false);
+      vtx(px[j] - nx, py[j] - ny, lz, cline[j], j == n - 1);
     }
   }
 }
-
-/* A disc of radius r around (x, y): centre colour c, rim colour e, as a
- * strip through the centre. */
-static void disc(float x, float y, float r, float z, uint32_t c, uint32_t e) {
-  for (int i = 0; i <= 32; i++) {
-    vtx(x, y, z, c, false);
-    vtx(x + r * cos_tab[i], y + r * sin_tab[i], z, e, i == 32);
-  }
-}
-
-#define Z_SUN 0.001f
-#define SUN_R 34.0f
 
 static void draw_tr(void *data) {
   (void)data;
-  const float t = s.t, W = (float)vid_mode->width, H = (float)vid_mode->height;
-  if (t >= T_WHITE1) return;
-  const float glow = fkey(KEYS(glow_keys), t);
-  if (glow > 0.0f) {
-    const float sx = W * 0.5f, sy = HORIZON_Y + fkey(KEYS(sun_keys), t);
-    const float reach = fkey(KEYS(reach_keys), t), bloom = fkey(KEYS(bloom_keys), t);
-    static const struct {
-      float radius, r, g, b, a;
-    } halos[] = {
-        {13.0f, 0.75f, 0.30f, 0.20f, 0.30f}, {6.5f, 0.85f, 0.45f, 0.22f, 0.40f},
-        {3.2f, 0.95f, 0.65f, 0.35f, 0.55f},  {1.7f, 1.0f, 0.85f, 0.60f, 0.75f},
-    };
-    const float big = SUN_R * halos[0].radius * reach;
-    float x0 = sx - big, x1 = sx + big, y0 = sy - big, y1 = sy + big;
-    x0 = x0 < 0.0f ? 0.0f : x0;
-    y0 = y0 < 0.0f ? 0.0f : y0;
-    x1 = x1 > W ? W : x1;
-    y1 = y1 > H ? H : y1;
+  const float W = (float)vid_mode->width, H = (float)vid_mode->height;
+  const float bright = fkey(KEYS(sun_bright_keys), s.t);
+  if (bright <= 0.0f || !tex_disc || !tex_corona || fade_white >= 1.0f) return;
+  const float cr = SUN_R * 3.4f, dr = SUN_R / 0.97f;
+  float x0 = sun_x - cr, x1 = sun_x + cr, y0 = sun_y - cr, y1 = sun_y + cr;
+  if (y0 > H) return;
+  x0 = x0 < 0.0f ? 0.0f : x0;
+  y0 = y0 < 0.0f ? 0.0f : y0;
+  x1 = x1 > W ? W : x1;
+  y1 = y1 > H ? H : y1;
+  const uint32_t zero = 0x00000000u;
 
-    /* 1. S = 0 over the halos' box. */
-    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true,
-            PVR_DEPTHCMP_ALWAYS, false);
-    quad(x0, y0, x1, y1, Z_SUN, 0x00000000u, 0x00000000u);
-    /* 2. S += halos and the disc. Alpha carries the bloom share. */
-    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, false, true,
-            PVR_DEPTHCMP_ALWAYS, false);
-    for (unsigned i = 0; i < sizeof(halos) / sizeof(halos[0]); i++) {
-      rgb_t c = {halos[i].r * glow, halos[i].g * glow, halos[i].b * glow};
-      disc(sx, sy, SUN_R * halos[i].radius * reach, Z_SUN, argb(halos[i].a * bloom * glow, c),
-           0x00000000u);
-    }
-    rgb_t core = {1.0f * glow * 1.6f, 0.95f * glow * 1.6f, 0.80f * glow * 1.6f};
-    uint32_t cc = argb(bloom, core);
-    disc(sx, sy, SUN_R, Z_SUN, cc, cc);
-    /* 3. P += S where the sky shows (the land is nearer: depth test). */
-    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false,
-            PVR_DEPTHCMP_GEQUAL, false);
-    quad(x0, y0, x1, y1, Z_SUN, 0xffffffffu, 0xffffffffu);
-    /* 4. P += S * S.alpha everywhere: the bloom over the land. */
-    if (bloom > 0.0f) {
-      hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false,
-              PVR_DEPTHCMP_ALWAYS, false);
-      quad(x0, y0, x1, y1, 10.0f, 0xffffffffu, 0xffffffffu);
-    }
-  }
-  /* Out of black at the start, into white at the end. */
-  float black = t < 5.0f ? 1.0f - t / 5.0f : 0.0f;
-  float white = t > T_WHITE0 ? (t - T_WHITE0) / (T_WHITE1 - T_WHITE0) : 0.0f;
-  if (black > 0.0f || white > 0.0f) {
-    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_INVSRCALPHA, false, false,
-            PVR_DEPTHCMP_ALWAYS, false);
-    if (black > 0.0f) quad(0.0f, 0.0f, W, H, 20.0f, argb(black, (rgb_t){0, 0, 0}), argb(black, (rgb_t){0, 0, 0}));
-    if (white > 0.0f) quad(0.0f, 0.0f, W, H, 20.0f, argb(white, (rgb_t){1, 1, 1}), argb(white, (rgb_t){1, 1, 1}));
-  }
+  /* 1. S = 0 over the sun's box. */
+  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS, false);
+  quad(x0, y0, x1, y1, Z_SUN, zero);
+  /* 2. S += corona, S += disc (the core saturates to white). */
+  hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ONE, false, true, PVR_DEPTHCMP_ALWAYS);
+  quad(sun_x - cr, sun_y - cr, sun_x + cr, sun_y + cr, Z_SUN,
+       argb(1.0f, (rgb_t){1.0f * bright, 0.62f * bright, 0.36f * bright}));
+  hdr_txr(tex_disc, PVR_BLEND_ONE, PVR_BLEND_ONE, false, true, PVR_DEPTHCMP_ALWAYS);
+  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN,
+       argb(1.0f, (rgb_t){1.0f * bright * 1.3f, 0.9f * bright * 1.3f, 0.7f * bright * 1.3f}));
+  /* 3. P += S where the sky shows: the land is nearer and fails the test. */
+  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+  quad(x0, y0, x1, y1, Z_SUN, 0xffffffffu);
 }
 
 /* ---------------------------------------------------------------- mode */
@@ -588,6 +859,9 @@ static void intro_finish(void) {
          (int)(s.worst_render_ms * 1000.0f), (unsigned)st.vtx_buffer_used_max);
   music_end();
   pvr_set_presort_mode(false);
+  if (tex_disc) pvr_mem_free(tex_disc);
+  if (tex_corona) pvr_mem_free(tex_corona);
+  tex_disc = tex_corona = NULL;
   sfx_init();
   s.done = true;
 #ifdef APDS_INTRO_EXIT
@@ -619,6 +893,12 @@ static void intro_updater(void *data) {
   for (int r = 0; r < ROWS; r++) {
     if ((float)rows[r].index * ROW_D - camz < Z_DROP) row_make(&rows[r], next_row++);
   }
+  camera_update();
+  fade_dark = s.t < 5.0f ? 1.0f - s.t / 5.0f : 0.0f;
+  fade_white = smooth01((s.t - T_WHITE0) / (T_WHITE1 - T_WHITE0));
+  glow = fkey(KEYS(glow_keys), s.t);
+  sun_x = (float)vid_mode->width * 0.5f;
+  sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
 
   pvr_set_presort_mode(true);
   enj_render_list_add(PVR_LIST_OP_POLY, draw_op, NULL);
@@ -636,9 +916,10 @@ static void intro_updater(void *data) {
   s.frames++;
   if ((int)s.t != s.print_second) {
     s.print_second = (int)s.t;
-    printf("intro: t=%d fps=%d render=%d us frame=%d us vtx=%u late=%d\n", s.print_second,
-           (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
-           (int)(st.frame_last_time / 1000u), (unsigned)st.vtx_buffer_used, s.late_frames);
+    printf("intro: t=%d fps=%d render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm\n",
+           s.print_second, (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
+           (int)(st.frame_last_time / 1000u), (unsigned)st.vtx_buffer_used, s.late_frames,
+           (int)(s.cam_x * 1000.0f), (int)(s.cam_h * 1000.0f));
   }
 }
 

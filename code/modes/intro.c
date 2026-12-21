@@ -51,8 +51,14 @@ alignas(32) static const uint8_t music_afx[] = {
 #embed "../../build/intro/sunrise.afx"
 };
 static const uint8_t music_afv[] = {
-#embed "../../assets/intro/sunrise.afv"
+#embed "../../build/intro/sunrise.afv"
 };
+/* The reverb: the music folder's own hall program when it brings one
+ * (hall.h, copied to build/intro; its ring is 32K words), else a preset. */
+#ifdef INTRO_DSP_HALL
+#include "hall.h"
+#define INTRO_DSP_RBL 2
+#endif
 #ifndef INTRO_DSP
 #define INTRO_DSP "room_large"
 /* The flow's speed, 256 = as written: AICAflow plays the notes sooner (the
@@ -703,7 +709,13 @@ static int music_start(void) {
            (unsigned)sizeof(music_afb));
   int r = afx_bank_load_memory(&s.bank, music_afb, sizeof(music_afb));
   if (!r) r = afx_bank_flow_upload(&s.bank, music_afx, sizeof(music_afx), &s.flow);
-  if (!r && !afx_dsp_program_preset(&program, INTRO_DSP)) r = afx_dsp_scene_program(&program, sizeof(program));
+#ifdef INTRO_DSP_HALL
+  if (!r) r = sunrise_hall_program(&program);
+  if (!r) r = afx_dsp_scene_program_ring(&program, sizeof(program), INTRO_DSP_RBL);
+#else
+  if (!r) r = afx_dsp_program_preset(&program, INTRO_DSP);
+  if (!r) r = afx_dsp_scene_program(&program, sizeof(program));
+#endif
   if (!r) r = afx_instance_activate(s.flow, &s.instance);
   if (!r) r = afx_instance_gain(s.instance, 255);
   if (!r) r = afx_instance_tempo(s.instance, INTRO_TEMPO_Q8);

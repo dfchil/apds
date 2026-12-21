@@ -47,16 +47,36 @@ $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a:
 
 # The intro's music: AICAflow sunrise player files (AFB, AFX), copied into
 # build/intro, which code/modes/intro.c embeds with its fine visualisation
-# (assets/intro/sunrise.afv: build/tools/afv_fine sunrise.afx out.afv 128).
+# (build/intro/sunrise.afv, made by build/tools/afv_fine from the AFX).
 # A pinned copy (zarathustra/sunrise/room-room_large, 2026-12-21 14:38: its
 # bank leaves room for room_large's ring); the player's own output changes
 # while the music is tuned.
 APDS_INTRO_MUSIC ?= $(HOME)/projects/dreamcast/apds-intro-music/sunrise-1438-room_large
-APDS_INTRO_FILES := $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx
-$(ENJ_BUILDDIR)/intro/%: $(APDS_INTRO_MUSIC)/%
+# A folder with a hall.h brings its own reverb (sunrise_hall_program).
+# The copies are refreshed whenever the folder's files differ, so pointing
+# APDS_INTRO_MUSIC elsewhere takes effect even with older files. The fine
+# visualisation is made from the folder's AFX.
+APDS_INTRO_HALL := $(wildcard $(APDS_INTRO_MUSIC)/hall.h)
+APDS_INTRO_FILES := $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx \
+	$(ENJ_BUILDDIR)/intro/sunrise.afv
+ifneq ($(APDS_INTRO_HALL),)
+APDS_INTRO_FILES += $(ENJ_BUILDDIR)/intro/hall.h
+$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -DINTRO_DSP_HALL -I$(ENJ_BUILDDIR)/intro
+endif
+$(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx: \
+		$(ENJ_BUILDDIR)/intro/%: $(APDS_INTRO_MUSIC)/% FORCE
 	@mkdir -p $(@D)
-	cp $< $@
-$(ENJ_BUILDDIR)/code/modes/intro.o: $(APDS_INTRO_FILES) assets/intro/sunrise.afv
+	@cmp -s $< $@ || cp $< $@
+ifneq ($(APDS_INTRO_HALL),)
+$(ENJ_BUILDDIR)/intro/hall.h: $(APDS_INTRO_HALL) FORCE
+	@mkdir -p $(@D)
+	@cmp -s $< $@ || cp $< $@
+endif
+$(ENJ_BUILDDIR)/intro/sunrise.afv: $(ENJ_BUILDDIR)/intro/sunrise.afx build/tools/afv_fine
+	build/tools/afv_fine $< $@ 128
+$(ENJ_BUILDDIR)/code/modes/intro.o: $(APDS_INTRO_FILES)
+.PHONY: FORCE
+FORCE:
 
 # Developer switches: APDS_DEFS=-DAPDS_INTRO_EXIT ends the program after the
 # intro (console runs), -DAPDS_NO_INTRO starts with the game.

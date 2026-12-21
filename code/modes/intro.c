@@ -3,8 +3,9 @@
  *
  * Each row is a line like the game's terrain with a black curtain under it;
  * the depth buffer makes every row hide what lies behind it. A row's shape
- * is the game's midpoint-displaced noise, mountains, mesas and ridges that
- * grow over several rows, walls at the sides, and the music in the middle:
+ * is the game's own terrain (terrain_generate: its hills and the flat
+ * player platforms), sections that run into each other over a few rows,
+ * walls at the sides, and the music in the middle:
  * the fine AFV (assets/intro/sunrise.afv, 128 bands, tools/afv_fine.c) at
  * the moment the camera passes over that row, low notes at the sides, high
  * ones in the middle, mirrored.
@@ -26,6 +27,7 @@
 #include <dc/pvr.h>
 #include <dc/video.h>
 #include <enDjinn/enj_enDjinn.h>
+#include <mortarlity/game/terrain.h>
 #include <mortarlity/modes/intro.h>
 #include <mortarlity/sfx/sounds.h>
 
@@ -103,16 +105,10 @@ static const fkey_t sun_bright_keys[] = {
     {0.0f, 0.0f}, {12.0f, 0.0f}, {T_CALL2, 0.5f}, {T_BROAD, 0.9f}, {T_TUTTI, 1.2f},
     {T_FINAL, 1.8f},
 };
-/* What the land is made of, by the time the camera passes a row:
- * noise amplitude, how high and how often the mountains come, side walls. */
-static const fkey_t noise_keys[] = {
-    {0.0f, 0.22f}, {T_CALL1, 0.3f}, {T_CALL2, 0.42f}, {T_CALL3, 0.55f}, {T_BROAD, 0.6f},
-};
-static const fkey_t mount_h_keys[] = {
+/* What the land is made of, by the time the camera passes a row: how
+ * high the game's terrain stands, and the walls at the sides. */
+static const fkey_t land_keys[] = {
     {0.0f, 0.9f}, {T_CALL1, 1.3f}, {T_CALL2, 1.9f}, {T_CALL3, 2.6f}, {T_BROAD, 3.0f},
-};
-static const fkey_t mount_p_keys[] = {
-    {0.0f, 0.30f}, {T_CALL2, 0.45f}, {T_CALL3, 0.6f}, {T_TUTTI, 0.6f}, {80.0f, 0.25f},
 };
 static const fkey_t wall_keys[] = {
     {0.0f, 0.6f}, {T_CALL2, 1.4f}, {T_CALL3, 2.2f}, {T_BROAD, 2.6f},
@@ -361,63 +357,49 @@ typedef struct {
 } row_t;
 
 static row_t rows[ROWS];
-static float noise[NP], fresh[NP];
 static int next_row;      /* the next row number to make */
 static float last_path_x; /* path_x of the newest row */
 
-static float frand(void) { return (float)rand() / (float)RAND_MAX * 2.0f - 1.0f; }
+/* The land is made of the game's own terrain (terrain_generate, as a scene
+ * gets it): SETS cross sections, each TILES terrains side by side, chained
+ * by their end heights like the game's scenes, SLICE_W units each. Rows run
+ * from one set to the next over SET_ROWS rows. 0..1 over the game's
+ * min_y..max_y. */
+#define SETS 16
+#define TILES 6
+#define SLICE_W 20.0f
+#define SET_ROWS 5
+static float sets[SETS][NP];
 
-static void displace(float *p, int l, int r, float rough) {
-  if (l + 1 >= r) return;
-  int m = (l + r) >> 1;
-  p[m] = (p[l] + p[r]) * 0.5f + frand() * rough;
-  displace(p, l, m, rough * 0.56f);
-  displace(p, m, r, rough * 0.56f);
-}
-
-/* Mountains, mesas and ridges: bumps that rise and fall over several rows. */
-enum { PEAK, MESA, RIDGE, DOUBLE };
-typedef struct {
-  float x, z, rx, rz, h;
-  int kind;
-} feature_t;
-#define FEATURES 64
-static feature_t features[FEATURES];
-static int feature_count;
-
-static void feature_spawn(int index, float t) {
-  if (feature_count >= FEATURES) return;
-  feature_t *f = &features[feature_count++];
-  int r = rand() % 10;
-  f->kind = r < 4 ? PEAK : r < 6 ? MESA : r < 8 ? RIDGE : DOUBLE;
-  f->h = fkey(KEYS(mount_h_keys), t) * (0.45f + 0.55f * (frand() * 0.5f + 0.5f));
-  f->rx = 0.8f + 2.6f * (frand() * 0.5f + 0.5f);
-  f->rz = 1.2f + 2.5f * (frand() * 0.5f + 0.5f);
-  if (f->kind == RIDGE) {
-    f->rz *= 3.0f;
-    f->rx *= 0.6f;
-  }
-  if (f->kind == MESA) f->h *= 0.6f;
-  /* Most near the flight path, some far out for the skyline. */
-  f->x = rand() % 10 < 7 ? frand() * 16.0f : frand() * 44.0f;
-  f->z = (float)index + 2.0f * f->rz;
-}
-
-static float feature_shape(const feature_t *f, float x) {
-  float u = fabsf(x - f->x) / f->rx;
-  switch (f->kind) {
-    case MESA:
-      return smooth01((1.15f - u) * 4.0f);
-    case DOUBLE: {
-      float a = fabsf(x - f->x + 0.6f * f->rx) / (0.55f * f->rx);
-      float b = fabsf(x - f->x - 0.6f * f->rx) / (0.45f * f->rx);
-      float pa = a < 1.0f ? (1.0f - a) * (1.0f - a) : 0.0f, pb = b < 1.0f ? 0.8f * (1.0f - b) * (1.0f - b) : 0.0f;
-      return pa > pb ? pa : pb;
+static void sets_make(void) {
+  for (int k = 0; k < SETS; k++) {
+    float prev_y = 0.0f;
+    for (int tile = 0; tile < TILES; tile++) {
+      /* The game's roughness: 5 * (0.3 .. 1.3). */
+      terrain_t *tr = terrain_generate(8, 5.0f * ((float)(rand() % 1000) / 1000.0f + 0.3f), prev_y);
+      if (!tr) continue;
+      const float x0 = -0.5f * SLICE_W * (float)TILES + SLICE_W * (float)tile;
+      const float w = (float)vid_mode->width, range = tr->max_y - tr->min_y;
+      const size_t nv = tr->num_verts;
+      for (int i = 0; i < NP; i++) {
+        float x = -XMAX + DX * (float)i;
+        if (x < x0 || x >= x0 + SLICE_W) continue;
+        float sx = (x - x0) / SLICE_W * w;
+        size_t j = 0;
+        while (j + 2 < nv && tr->verts[j + 1].x <= sx) j++;
+        float xa = tr->verts[j].x, xb = tr->verts[j + 1].x;
+        float u = xb > xa ? (sx - xa) / (xb - xa) : 0.0f;
+        float y = tr->verts[j].y + (tr->verts[j + 1].y - tr->verts[j].y) * clamp01(u);
+        sets[k][i] = clamp01((y - tr->min_y) / range);
+      }
+      prev_y = tr->verts[nv - 1].y;
+      free(tr);
     }
-    default:
-      return u < 1.0f ? (1.0f - u) * sqrtf(1.0f - u) : 0.0f;
   }
 }
+
+/* Which set the rows from block n on start from. */
+static int set_of(int n) { return (int)(((uint32_t)n * 2654435761u) >> 20) % SETS; }
 
 static void row_make(row_t *row, int index) {
   static float bands[256];
@@ -425,49 +407,25 @@ static void row_make(row_t *row, int index) {
   const float t = cam_time((float)index * ROW_D - Z_NOW);
   const float tc = t < 0.0f ? 0.0f : t;
 
-  /* Noise that runs on from the row before (AR(1)), so ridges continue. */
-  fresh[0] = frand();
-  fresh[NP - 1] = frand();
-  displace(fresh, 0, NP - 1, 1.0f);
-  for (int i = 0; i < NP; i++) noise[i] = noise[i] * 0.8f + fresh[i] * 0.6f;
-  const float a_noise = fkey(KEYS(noise_keys), tc), wall = fkey(KEYS(wall_keys), tc);
-
+  const float scale = fkey(KEYS(land_keys), tc), wall = fkey(KEYS(wall_keys), tc);
   float dt = cam_time((float)index * ROW_D - Z_NOW + ROW_D * 0.5f) -
              cam_time((float)index * ROW_D - Z_NOW - ROW_D * 0.5f);
   bool sound = t >= 0.0f && afv_bands > 1;
   if (sound) music_at(t, dt, bands);
 
-  if (frand() * 0.5f + 0.5f < fkey(KEYS(mount_p_keys), tc)) feature_spawn(index, tc);
-  /* Each feature's weight on this row; drop the ones behind. */
-  float fw[FEATURES];
-  for (int k = 0; k < feature_count; k++) {
-    float d = ((float)index - features[k].z) / features[k].rz;
-    if (d > 2.5f) {
-      features[k--] = features[--feature_count];
-      continue;
-    }
-    fw[k] = features[k].h * expf(-d * d);
-  }
-
+  /* The game's terrain, from one set to the next. */
+  const int block = index / SET_ROWS;
+  const float *a = sets[set_of(block)], *b = sets[set_of(block + 1)];
+  const float u = smooth01((float)(index - block * SET_ROWS) / (float)SET_ROWS);
   for (int i = 0; i < NP; i++) {
     float x = -XMAX + DX * (float)i, ax = fabsf(x);
-    float h = 0.18f + a_noise * (noise[i] + 0.35f);
-    if (h < 0.02f) h = 0.02f;
+    float h = 0.12f + scale * (a[i] + (b[i] - a[i]) * u);
     /* Walls far out at the sides. */
     if (ax > 16.0f) {
       float w = (ax - 16.0f) / 26.0f;
       h += wall * (w > 1.0f ? 1.0f : w * w);
     }
     row->h[i] = h;
-  }
-  for (int k = 0; k < feature_count; k++) {
-    if (fw[k] < 0.02f) continue;
-    int i0 = (int)((features[k].x - 1.5f * features[k].rx + XMAX) / DX);
-    int i1 = (int)((features[k].x + 1.5f * features[k].rx + XMAX) / DX) + 1;
-    if (i0 < 0) i0 = 0;
-    if (i1 > NP - 1) i1 = NP - 1;
-    for (int i = i0; i <= i1; i++)
-      row->h[i] += fw[k] * feature_shape(&features[k], -XMAX + DX * (float)i) * (1.0f + 0.25f * noise[i]);
   }
   for (int i = 0; i < NP; i++) {
     float ax = fabsf(-XMAX + DX * (float)i), h = row->h[i];
@@ -683,10 +641,9 @@ static void intro_start(void) {
   afv_open();
   climb_setup();
   srand(1896);
-  for (int i = 0; i < NP; i++) noise[i] = 0.0f;
   next_row = 0;
   last_path_x = 0.0f;
-  feature_count = 0;
+  sets_make();
   for (int i = 0; i < ROWS; i++) row_make(&rows[i], next_row++);
   s.cam_x = rows[0].path_x;
   s.cam_h = H_START;

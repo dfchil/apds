@@ -239,12 +239,26 @@ static int make_flow(const pcm_t *pcm, uint32_t bank_offset, afx_asset_t *out_fl
   return afx_bank_flow_upload(&bank, file, total, out_flow);
 }
 
-void sfx_init() {
-  pcm_t pcm[SFX_COUNT];
-  uint32_t offsets[SFX_COUNT];
+static bool driver_ready;
+
+int sfx_driver_init() {
+  if (driver_ready) {
+    return 0;
+  }
   int result = afx_init(firmware, sizeof(firmware));
   if (result) {
     ENJ_DEBUG_PRINT("afx_init failed: %d\n", result);
+    return result;
+  }
+  driver_ready = true;
+  return 0;
+}
+
+void sfx_init() {
+  pcm_t pcm[SFX_COUNT];
+  uint32_t offsets[SFX_COUNT];
+  int result = sfx_driver_init();
+  if (result) {
     return;
   }
   for (int i = 0; i < SFX_COUNT; i++) {
@@ -267,7 +281,10 @@ void sfx_init() {
   }
 }
 
-void sfx_shutdown() { afx_shutdown(); }
+void sfx_shutdown() {
+  afx_shutdown();
+  driver_ready = false;
+}
 
 /* volume and pan 0..255 as before; pan 128 is centre. */
 int sfx_play(sfx_ref_t sfx, int volume, int pan) {

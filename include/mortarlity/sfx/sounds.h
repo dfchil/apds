@@ -9,6 +9,9 @@ typedef enum : uint8_t {
   SFX_COUNT,
 } sfx_ref_t;
 
+/* Loads AICAflow onto the AICA (once); sfx_init does it too. */
+int sfx_driver_init();
+/* The driver, then the effects' bank and flows. */
 void sfx_init();
 void sfx_shutdown();
 int sfx_play(sfx_ref_t sfx, int volume, int pan);

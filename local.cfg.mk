@@ -32,3 +32,22 @@ $(ENJ_BINDIR)/$(ENJ_BASENAME).elf: $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_ho
 
 $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a:
 	$(MAKE) -C $(@D)
+
+# The intro's music: AICAflow sunrise player files (AFB, AFX), copied into
+# build/intro, which code/modes/intro.c embeds with its fine visualisation
+# (assets/intro/sunrise.afv: build/tools/afv_fine sunrise.afx out.afv 128).
+APDS_INTRO_MUSIC ?= $(HOME)/projects/dreamcast/AICAflow-main/examples/sunrise_player/cdrom/aicaflow_sunrise_player
+APDS_INTRO_FILES := $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx
+$(ENJ_BUILDDIR)/intro/%: $(APDS_INTRO_MUSIC)/%
+	@mkdir -p $(@D)
+	cp $< $@
+$(ENJ_BUILDDIR)/code/modes/intro.o: $(APDS_INTRO_FILES) assets/intro/sunrise.afv
+
+# Developer switches: APDS_DEFS=-DAPDS_INTRO_EXIT ends the program after the
+# intro (console runs), -DAPDS_NO_INTRO starts with the game.
+ENJ_CFLAGS += $(APDS_DEFS)
+
+build/tools/afv_fine: tools/afv_fine.c $(ENJ_AICAFLOW_DIR)/driver/format/src/codec.c
+	@mkdir -p $(@D)
+	gcc -O2 -std=gnu11 -Wall -I$(ENJ_AICAFLOW_DIR)/driver/format/include \
+		-I$(ENJ_AICAFLOW_DIR)/driver/include $^ -lm -o $@

@@ -51,3 +51,7 @@ build/tools/afv_fine: tools/afv_fine.c $(ENJ_AICAFLOW_DIR)/driver/format/src/cod
 	@mkdir -p $(@D)
 	gcc -O2 -std=gnu11 -Wall -I$(ENJ_AICAFLOW_DIR)/driver/format/include \
 		-I$(ENJ_AICAFLOW_DIR)/driver/include $^ -lm -o $@
+
+# The intro builds with -O2 whatever OPTLEVEL the rest has (it is after
+# enDjinn's -O$(OPTLEVEL) in DEFINES, so it wins).
+$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -O2

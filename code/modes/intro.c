@@ -165,15 +165,12 @@ static inline float smooth01(float u) {
 /* The frame's fade: out of black at the start, into white at the end. */
 static float fade_dark, fade_white;
 
-static uint32_t argb(float a, rgb_t c) {
-  float v[4] = {a, c.r, c.g, c.b};
-  uint32_t out = 0;
-  for (int i = 0; i < 4; i++) {
-    float x = v[i];
-    if (i) x = x * (1.0f - fade_dark) * (1.0f - fade_white) + fade_white;
-    out = (out << 8) | (uint32_t)(clamp01(x) * 255.0f + 0.5f);
-  }
-  return out;
+static float fade_mul = 1.0f, fade_add; /* from fade_dark and fade_white */
+
+static inline uint32_t chan(float x) { return (uint32_t)(clamp01(x * fade_mul + fade_add) * 255.0f + 0.5f); }
+
+static inline uint32_t argb(float a, rgb_t c) {
+  return ((uint32_t)(clamp01(a) * 255.0f + 0.5f) << 24) | (chan(c.r) << 16) | (chan(c.g) << 8) | chan(c.b);
 }
 
 /* ---------------------------------------------------------------- music */
@@ -270,7 +267,11 @@ static void climb_setup(void) {
     steps[step_count].t0 = (float)low / (float)afv_rate;
     steps[step_count].t1 = (float)f / (float)afv_rate;
     strength[step_count] = s;
-    if (strongest < 0 || sm[f] > sm[(int)(steps[strongest].t1 * (float)afv_rate)]) strongest = step_count;
+    /* The sunrise: the strongest before the last chord (which turns the
+     * picture white). */
+    if ((float)f / (float)afv_rate < T_FINAL - 2.0f &&
+        (strongest < 0 || sm[f] > sm[(int)(steps[strongest].t1 * (float)afv_rate + 0.5f)]))
+      strongest = step_count;
     step_count++;
     last = f;
   }
@@ -455,10 +456,19 @@ static void row_make(row_t *row, int index) {
       float w = (ax - 16.0f) / 26.0f;
       h += wall * (w > 1.0f ? 1.0f : w * w);
     }
-    for (int k = 0; k < feature_count; k++) {
-      if (fw[k] < 0.02f || fabsf(x - features[k].x) > 1.5f * features[k].rx) continue;
-      h += fw[k] * feature_shape(&features[k], x) * (1.0f + 0.25f * noise[i]);
-    }
+    row->h[i] = h;
+  }
+  for (int k = 0; k < feature_count; k++) {
+    if (fw[k] < 0.02f) continue;
+    int i0 = (int)((features[k].x - 1.5f * features[k].rx + XMAX) / DX);
+    int i1 = (int)((features[k].x + 1.5f * features[k].rx + XMAX) / DX) + 1;
+    if (i0 < 0) i0 = 0;
+    if (i1 > NP - 1) i1 = NP - 1;
+    for (int i = i0; i <= i1; i++)
+      row->h[i] += fw[k] * feature_shape(&features[k], -XMAX + DX * (float)i) * (1.0f + 0.25f * noise[i]);
+  }
+  for (int i = 0; i < NP; i++) {
+    float ax = fabsf(-XMAX + DX * (float)i), h = row->h[i];
     if (sound) {
       /* Low bands at |x| = 0.85 XM_DATA, high in the middle; past the low
        * end the lowest band tapers out. */
@@ -624,7 +634,7 @@ static struct {
   float t;              /* music time, seconds */
   float cam_x, cam_h;   /* camera: sideways and height */
   int frames, late_frames;
-  float worst_build_ms, worst_render_ms;
+  float worst_build_ms, worst_render_ms, worst_draw_ms, draw_ms;
   int print_second;
 } s;
 
@@ -725,8 +735,16 @@ static rgb_t glow_at(float x, float y) {
   return (rgb_t){a * 1.0f + b * 1.0f, a * 0.8f + b * 0.45f, a * 0.55f + b * 0.3f};
 }
 
+static void draw_op_body(void);
 static void draw_op(void *data) {
   (void)data;
+  uint64_t t0 = timer_ns_gettime64();
+  draw_op_body();
+  s.draw_ms = (float)(timer_ns_gettime64() - t0) * 1e-6f;
+  if (s.frames > 2 && s.draw_ms > s.worst_draw_ms) s.worst_draw_ms = s.draw_ms;
+}
+
+static void draw_op_body(void) {
   const float t = s.t, W = (float)vid_mode->width, H = (float)vid_mode->height, CX = W * 0.5f;
   rgb_t fog = key_rgb(KEYS(fog_keys), t), top = key_rgb(KEYS(sky_keys), t);
   {
@@ -853,9 +871,10 @@ static void draw_tr(void *data) {
 static void intro_finish(void) {
   pvr_stats_t st;
   pvr_get_stats(&st);
-  printf("intro: done at %d ms, %d frames, %d late, worst build %d us, worst render %d us, "
+  printf("intro: done at %d ms, %d frames, %d late, worst build %d us, worst draw %d us, worst render %d us, "
          "vertex buffer max %u\n",
          (int)(s.t * 1000.0f), s.frames, s.late_frames, (int)(s.worst_build_ms * 1000.0f),
+         (int)(s.worst_draw_ms * 1000.0f),
          (int)(s.worst_render_ms * 1000.0f), (unsigned)st.vtx_buffer_used_max);
   music_end();
   pvr_set_presort_mode(false);
@@ -896,6 +915,8 @@ static void intro_updater(void *data) {
   camera_update();
   fade_dark = s.t < 5.0f ? 1.0f - s.t / 5.0f : 0.0f;
   fade_white = smooth01((s.t - T_WHITE0) / (T_WHITE1 - T_WHITE0));
+  fade_mul = (1.0f - fade_dark) * (1.0f - fade_white);
+  fade_add = fade_white;
   glow = fkey(KEYS(glow_keys), s.t);
   sun_x = (float)vid_mode->width * 0.5f;
   sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
@@ -916,8 +937,8 @@ static void intro_updater(void *data) {
   s.frames++;
   if ((int)s.t != s.print_second) {
     s.print_second = (int)s.t;
-    printf("intro: t=%d fps=%d render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm\n",
-           s.print_second, (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
+    printf("intro: t=%d fps=%d build=%d us draw=%d us render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm\n",
+           s.print_second, (int)(build * 1000.0f), (int)(s.draw_ms * 1000.0f), (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
            (int)(st.frame_last_time / 1000u), (unsigned)st.vtx_buffer_used, s.late_frames,
            (int)(s.cam_x * 1000.0f), (int)(s.cam_h * 1000.0f));
   }

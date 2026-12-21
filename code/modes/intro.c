@@ -11,8 +11,8 @@
  * ones in the middle, mirrored.
  *
  * The camera starts close to the ground and weaves along the low ground
- * between the heights. Each crescendo lifts it a little, as much as the
- * music rises; on the strongest (bar 19, full organ) it climbs, flying on
+ * between the heights, banking into each sideways move. Each crescendo
+ * lifts it as much as the music rises, and it comes down again after; on the strongest (bar 19, full organ) it climbs, flying on
  * at the same speed, until the
  * land lies below the horizon and the sun is in full view. The last chord
  * turns the picture white.
@@ -108,7 +108,7 @@ static const fkey_t sun_bright_keys[] = {
 /* What the land is made of, by the time the camera passes a row: how
  * high the game's terrain stands, and the walls at the sides. */
 static const fkey_t land_keys[] = {
-    {0.0f, 0.9f}, {T_CALL1, 1.3f}, {T_CALL2, 1.9f}, {T_CALL3, 2.6f}, {T_BROAD, 3.0f},
+    {0.0f, 1.7f}, {T_CALL1, 2.1f}, {T_CALL2, 2.6f}, {T_CALL3, 3.1f}, {T_BROAD, 3.5f},
 };
 static const fkey_t wall_keys[] = {
     {0.0f, 0.6f}, {T_CALL2, 1.4f}, {T_CALL3, 2.2f}, {T_BROAD, 2.6f},
@@ -183,8 +183,32 @@ static void afv_open(void) {
   afv_data = music_afv + 12;
 }
 
+/* The music's level envelope: each frame's loudest band, held with a decay
+ * of half in 3 s forwards and backwards. music_at divides by it, so quiet
+ * passages move the land as much as loud ones. */
+static float env[6000];
+
+static void env_setup(void) {
+  int n = afv_frames < 6000 ? afv_frames : 6000;
+  const float decay = 0.99615f; /* 0.5 per 180 frames */
+  float run = 0.0f;
+  for (int f = 0; f < n; f++) {
+    const uint8_t *v = afv_data + f * afv_bands;
+    float top = 0.0f;
+    for (int b = 0; b < afv_bands; b++)
+      if ((float)v[b] > top) top = (float)v[b];
+    run = run * decay > top ? run * decay : top;
+    env[f] = run;
+  }
+  run = 0.0f;
+  for (int f = n - 1; f >= 0; f--) {
+    run = run * decay > env[f] ? run * decay : env[f];
+    env[f] = (run < 30.0f ? 30.0f : run) / 255.0f;
+  }
+}
+
 /* The music around time t (the loudest frame of each band over a row's
- * time), smoothed over neighbouring bands, 0..1. */
+ * time), smoothed over neighbouring bands, over the envelope, 0..1. */
 static void music_at(float t, float dt, float *out) {
   static float raw[256];
   int f0 = (int)((t - dt * 0.5f) * (float)afv_rate), f1 = (int)((t + dt * 0.5f) * (float)afv_rate);
@@ -207,24 +231,28 @@ static void music_at(float t, float dt, float *out) {
     }
     out[b] = s / 255.0f;
   }
+  int fc = (int)(t * (float)afv_rate);
+  fc = fc < 0 ? 0 : fc >= afv_frames || fc >= 6000 ? (afv_frames < 6000 ? afv_frames : 6000) - 1 : fc;
+  for (int b = 0; b < afv_bands; b++) out[b] = clamp01(out[b] / env[fc]);
 }
 
 /* ---------------------------------------------------------------- climb
- * The camera's height: a step up for each crescendo, as big as the music's
+ * The camera's height: a lift for each crescendo, as big as the music's
  * rise into it, found in the AFV's loudness (RMS over the bands, smoothed
- * over a second). The strongest one is the sunrise: a long climb to
- * H_TOP. */
+ * over a second), that comes down again after it. The strongest one before
+ * the last chord is the sunrise: a long climb to H_TOP, which stays. */
 #define H_START 0.75f
-#define CLIMB_SUM 1.9f  /* all steps before the sunrise together */
-#define H_TOP 7.5f
-#define T_RISE0 (T_TUTTI - 0.3f)
-#define T_RISE1 (T_TUTTI + 6.5f)
+#define CLIMB_GAIN 3.2f /* lift per unit of crescendo strength */
+#define HOLD 0.8f       /* seconds at the top of a lift */
+#define FALL 3.5f       /* seconds back down */
+#define H_TOP 8.5f
+#define RISE_S 6.8f     /* the sunrise climb's length */
 #define MAX_STEPS 24
 
 static struct {
   float t0, t1, h;
 } steps[MAX_STEPS];
-static int step_count;
+static int step_count, sunrise = -1;
 
 static void climb_setup(void) {
   static float loud[6000];
@@ -247,10 +275,11 @@ static void climb_setup(void) {
     if (sm[f] > top) top = sm[f];
   }
   /* Peaks: the highest point within 2 s either way, above a fifth of the
-   * loudest. A step rises from the quietest point since the last peak. */
-  float strength[MAX_STEPS], total = 0.0f;
-  int strongest = -1, last = 0;
+   * loudest. A lift rises from the quietest point since the last peak. */
+  float strength[MAX_STEPS];
+  int last = 0;
   step_count = 0;
+  sunrise = -1;
   for (int f = 1; f < n - 1 && step_count < MAX_STEPS; f++) {
     if (sm[f] < 0.2f * top) continue;
     bool peak = true;
@@ -260,40 +289,43 @@ static void climb_setup(void) {
     int low = last;
     for (int g = last; g < f; g++)
       if (sm[g] < sm[low]) low = g;
-    float s = (sm[f] - sm[low]) / top;
     steps[step_count].t0 = (float)low / (float)afv_rate;
     steps[step_count].t1 = (float)f / (float)afv_rate;
-    strength[step_count] = s;
+    strength[step_count] = (sm[f] - sm[low]) / top;
     /* The sunrise: the strongest before the last chord (which turns the
      * picture white). */
     if ((float)f / (float)afv_rate < T_FINAL - 2.0f &&
-        (strongest < 0 || sm[f] > sm[(int)(steps[strongest].t1 * (float)afv_rate + 0.5f)]))
-      strongest = step_count;
+        (sunrise < 0 || sm[f] > sm[(int)(steps[sunrise].t1 * (float)afv_rate + 0.5f)]))
+      sunrise = step_count;
     step_count++;
     last = f;
   }
-  for (int i = 0; i < step_count && i < strongest; i++) total += strength[i];
-  float h = H_START;
   for (int i = 0; i < step_count; i++) {
-    if (i < strongest) {
-      steps[i].h = total > 0.0f ? CLIMB_SUM * strength[i] / total : 0.0f;
-      h += steps[i].h;
-    } else if (i == strongest) {
+    if (i == sunrise) {
       steps[i].t0 = steps[i].t1 - 0.6f;
-      steps[i].t1 = steps[i].t0 + (T_RISE1 - T_RISE0);
-      steps[i].h = H_TOP - h;
+      steps[i].t1 = steps[i].t0 + RISE_S;
+      steps[i].h = H_TOP;
     } else {
-      steps[i].h = 0.0f;
+      steps[i].h = i < sunrise ? CLIMB_GAIN * strength[i] : 0.0f;
     }
-    printf("intro: crescendo %d %d..%d ms strength %d%% step %d mm%s\n", i,
+    printf("intro: crescendo %d %d..%d ms strength %d%% lift %d mm%s\n", i,
            (int)(steps[i].t0 * 1000.0f), (int)(steps[i].t1 * 1000.0f),
-           (int)(strength[i] * 100.0f), (int)(steps[i].h * 1000.0f), i == strongest ? " (sunrise)" : "");
+           (int)(strength[i] * 100.0f), (int)(steps[i].h * 1000.0f), i == sunrise ? " (sunrise)" : "");
   }
 }
 
 static float climb(float t) {
   float h = H_START;
-  for (int i = 0; i < step_count; i++) h += steps[i].h * smooth01((t - steps[i].t0) / (steps[i].t1 - steps[i].t0));
+  for (int i = 0; i < step_count; i++) {
+    if (i == sunrise || steps[i].h <= 0.0f) continue;
+    float up = smooth01((t - steps[i].t0) / (steps[i].t1 - steps[i].t0));
+    float down = smooth01((t - steps[i].t1 - HOLD) / FALL);
+    h += steps[i].h * up * (1.0f - down);
+  }
+  if (sunrise >= 0) {
+    float u = smooth01((t - steps[sunrise].t0) / (steps[sunrise].t1 - steps[sunrise].t0));
+    h += (H_TOP - h) * u;
+  }
   return h;
 }
 
@@ -331,11 +363,13 @@ static float cam_time(float z) {
 /* ---------------------------------------------------------------- land */
 #define FOCAL 320.0f      /* pixels per unit at depth 1 */
 #define HORIZON_Y 200.0f  /* the horizon's screen row */
-#define H_MAX 4.2f        /* the highest peak */
+#define H_MAX 5.0f        /* the highest peak */
 #define ROW_D 1.0f
 #define ROWS 48           /* rows alive at once */
 #define Z_DROP 0.35f      /* a row this close is dropped */
 #define Z_NOW 2.0f        /* the row this far ahead sounds now */
+#define ROLL_K 0.07f     /* roll in radians per unit a second sideways */
+#define ROLL_MAX 0.26f   /* about 15 degrees */
 #define CLEARANCE 0.45f   /* the camera's least height over the land ahead */
 #define LINE_RGB ((rgb_t){0.06f, 0.82f, 0.25f})
 /* Depths (1/w): the PVR clears to 0.0001 (KOS's zclip); the sky lies just
@@ -347,7 +381,7 @@ static float cam_time(float z) {
 #define DX 0.05f
 #define XMAX (DX * (float)(NP / 2))
 #define XM_DATA 10.0f   /* the music spans |x| <= XM_DATA */
-#define A_MUSIC 2.1f
+#define A_MUSIC 2.4f
 #define FLIGHT_X_MAX 14.0f  /* the camera's path keeps |x| below this */
 
 typedef struct {
@@ -400,6 +434,10 @@ static void sets_make(void) {
 
 /* Which set the rows from block n on start from. */
 static int set_of(int n) { return (int)(((uint32_t)n * 2654435761u) >> 20) % SETS; }
+/* And how high that block stands: 0.5 .. 1.6. */
+static float set_scale(int n) {
+  return 0.5f + 1.1f * (float)((((uint32_t)n * 2246822519u + 374761393u) >> 12) & 1023u) / 1023.0f;
+}
 
 static void row_make(row_t *row, int index) {
   static float bands[256];
@@ -417,9 +455,11 @@ static void row_make(row_t *row, int index) {
   const int block = index / SET_ROWS;
   const float *a = sets[set_of(block)], *b = sets[set_of(block + 1)];
   const float u = smooth01((float)(index - block * SET_ROWS) / (float)SET_ROWS);
+  const float bs = scale * (set_scale(block) + (set_scale(block + 1) - set_scale(block)) * u);
   for (int i = 0; i < NP; i++) {
     float x = -XMAX + DX * (float)i, ax = fabsf(x);
-    float h = 0.12f + scale * (a[i] + (b[i] - a[i]) * u);
+    float v = a[i] + (b[i] - a[i]) * u;
+    float h = 0.12f + bs * 1.3f * v * sqrtf(v);
     /* Walls far out at the sides. */
     if (ax > 16.0f) {
       float w = (ax - 16.0f) / 26.0f;
@@ -442,7 +482,7 @@ static void row_make(row_t *row, int index) {
         float taper = 1.0f - (u - 1.0f) / 0.47f;
         m = taper > 0.0f ? bands[0] * taper * taper : 0.0f;
       }
-      h += A_MUSIC * m * sqrtf(sqrtf(m));
+      h += A_MUSIC * sqrtf(m) * sqrtf(sqrtf(m));
     }
     row->h[i] = h > H_MAX ? H_MAX : h;
   }
@@ -516,11 +556,15 @@ static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int d
   hdr_ctx(&cxt, PVR_LIST_TR_POLY, false, src, dst, ssel, dsel, depthcmp, false);
 }
 
+/* The camera's roll as a turn of the picture about (roll_cx, HORIZON_Y). */
+static float roll_c = 1.0f, roll_s, roll_cx;
+
 static inline void vtx_uv(float x, float y, float z, float u, float v, uint32_t c, bool eol) {
   pvr_vertex_t *p = (pvr_vertex_t *)pvr_dr_target();
+  const float dx = x - roll_cx, dy = y - HORIZON_Y;
   p->flags = eol ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-  p->x = x * xs;
-  p->y = y;
+  p->x = (roll_cx + dx * roll_c - dy * roll_s) * xs;
+  p->y = HORIZON_Y + dx * roll_s + dy * roll_c;
   p->z = z;
   p->u = u;
   p->v = v;
@@ -541,12 +585,13 @@ static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c) {
 /* The fog table: entry k starts at 1/w * FOG_D = 2^(k/16) (1 + k%16 / 16),
  * the far end first. */
 #define FOG_D 50.0f
+#define FOG_FULL 40.0f /* rows past this are all haze */
 static void fog_setup(void) {
   float table[129];
   for (int k = 0; k <= 128; k++) {
     float zs = k == 128 ? 256.0f : ldexpf(1.0f + (float)(k & 15) / 16.0f, k >> 4);
     float dist = FOG_D / zs;
-    table[k] = smooth01((dist - 6.0f) / (FOG_D - 4.0f - 6.0f));
+    table[k] = smooth01((dist - 5.0f) / (FOG_FULL - 5.0f));
   }
   pvr_fog_table_color(1.0f, 0.0f, 0.0f, 0.0f);
   pvr_fog_far_depth(FOG_D);
@@ -593,6 +638,7 @@ static struct {
   uint64_t clock0_ms;
   float t;              /* music time, seconds */
   float cam_x, cam_h;   /* camera: sideways and height */
+  float roll;           /* the picture's turn, radians */
   int frames, late_frames;
   float worst_build_ms, worst_render_ms, worst_draw_ms, draw_ms;
   int print_second;
@@ -639,6 +685,7 @@ static void music_end(void) {
 static void intro_start(void) {
   xs = (float)ENJ_XSCALE;
   afv_open();
+  env_setup();
   climb_setup();
   srand(1896);
   next_row = 0;
@@ -673,7 +720,12 @@ static void camera_update(void) {
       }
     }
   }
+  const float old_x = s.cam_x;
   s.cam_x += (target_x - s.cam_x) * 0.06f;
+  /* Bank into the sideways moves, like a plane in a turn. */
+  float want_roll = -ROLL_K * (s.cam_x - old_x) * 60.0f;
+  want_roll = want_roll > ROLL_MAX ? ROLL_MAX : want_roll < -ROLL_MAX ? -ROLL_MAX : want_roll;
+  s.roll += (want_roll - s.roll) * 0.05f;
   float want = climb(s.t), floor_h = ground + CLEARANCE;
   if (want < floor_h) want = floor_h;
   s.cam_h += (want - s.cam_h) * (want > s.cam_h ? 0.12f : 0.03f);
@@ -716,14 +768,15 @@ static void draw_op_body(void) {
   /* Sky, behind everything, no fog: the gradient plus the glow, as a grid. */
   hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   /* GY bands down to the horizon, one more from there to the bottom. */
-  enum { GX = 24, GY = 10 };
+  enum { GX = 28, GY = 12 };
+  const float SKY_PAD = 200.0f; /* the turned picture needs more than the screen */
   for (int j = 0; j <= GY; j++) {
     for (int i = 0; i <= GX; i++) {
-      float x = W * (float)i / (float)GX;
+      float x = -SKY_PAD + (W + 2.0f * SKY_PAD) * (float)i / (float)GX;
       for (int e = 0; e < 2; e++) {
         int row = j + e;
-        float y = row <= GY ? HORIZON_Y * (float)row / (float)GY : H;
-        float m = y < HORIZON_Y ? (y / HORIZON_Y) * (y / HORIZON_Y) : 1.0f;
+        float y = row <= GY ? -SKY_PAD + (HORIZON_Y + SKY_PAD) * (float)row / (float)GY : H + SKY_PAD;
+        float m = smooth01(y / (HORIZON_Y * 0.85f));
         rgb_t g = glow_at(x, y);
         rgb_t c = {top.r + (fog.r - top.r) * m + g.r, top.g + (fog.g - top.g) * m + g.g,
                    top.b + (fog.b - top.b) * m + g.b};
@@ -737,10 +790,10 @@ static void draw_op_body(void) {
   {
     const float zn = 0.3f, zf = FOG_D + 10.0f, sn = FOCAL / zn, sf = FOCAL / zf;
     const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
-    vtx(-8.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(W + 8.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(-8.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, false);
-    vtx(W + 8.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, true);
+    vtx(-2000.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(W + 2000.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(-2000.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, false);
+    vtx(W + 2000.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, true);
   }
 
   const float camz = cam_z(t);
@@ -756,21 +809,24 @@ static void draw_op_body(void) {
     /* Samples about 8 pixels apart on a power-of-two grid of the profile,
      * around the camera. */
     int step = 1;
-    while (step < 512 && DX * (float)(step * 2) * k <= 10.0f) step <<= 1;
-    const float span = (CX + 12.0f) / k;
+    while (step < 512 && DX * (float)(step * 2) * k <= 12.0f) step <<= 1;
+    const float span = (CX * 1.3f + 12.0f) / k; /* wide enough for the roll */
     int c = (int)((cx + XMAX) / DX + 0.5f);
     c = (c / step) * step;
     int m = (int)(span / (DX * (float)step)) + 1;
     int j0 = -m, j1 = m;
     if (c + j0 * step < 0) j0 = -(c / step);
     if (c + j1 * step > NP - 1) j1 = (NP - 1 - c) / step;
+    /* New rows come in at the far end lying flat, inside the haze, and
+     * rise as they come out of it. */
+    const float flat = smooth01((Z_DROP + (float)ROWS - 1.5f - zc) / 7.0f);
     int n = 0;
     float ymin = 1e9f;
     for (int j = j0; j <= j1; j++) {
       int i = c + j * step;
       float x = -XMAX + DX * (float)i;
       px[n] = CX + k * (x - cx);
-      py[n] = HORIZON_Y + k * (ch - row->h[i]);
+      py[n] = HORIZON_Y + k * (ch - row->h[i] * flat);
       if (py[n] < ymin) ymin = py[n];
       rgb_t g = glow_at(px[n], py[n]);
       ctop[n] = argb(1.0f, (rgb_t){g.r * 0.45f, g.g * 0.45f, g.b * 0.45f});
@@ -878,6 +934,9 @@ static void intro_updater(void *data) {
   fade_add = fade_white;
   glow = fkey(KEYS(glow_keys), s.t);
   sun_x = (float)vid_mode->width * 0.5f;
+  roll_cx = sun_x;
+  roll_c = cosf(s.roll);
+  roll_s = sinf(s.roll);
   sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
 
   pvr_set_presort_mode(true);
@@ -896,10 +955,10 @@ static void intro_updater(void *data) {
   s.frames++;
   if ((int)s.t != s.print_second) {
     s.print_second = (int)s.t;
-    printf("intro: t=%d fps=%d build=%d us draw=%d us render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm\n",
+    printf("intro: t=%d fps=%d build=%d us draw=%d us render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm roll=%d mrad\n",
            s.print_second, (int)(build * 1000.0f), (int)(s.draw_ms * 1000.0f), (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
            (int)(st.frame_last_time / 1000u), (unsigned)st.vtx_buffer_used, s.late_frames,
-           (int)(s.cam_x * 1000.0f), (int)(s.cam_h * 1000.0f));
+           (int)(s.cam_x * 1000.0f), (int)(s.cam_h * 1000.0f), (int)(s.roll * 1000.0f));
   }
 }
 

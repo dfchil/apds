@@ -943,11 +943,13 @@ static const char *const glyph_strokes[128] = {
     ['v'] = "04 4c 84",
     ['w'] = "04 2c 46 6c 84",
     ['\''] = "40 43",
+    [','] = "4c 4d 3f",
 };
 
 #define WORD_U 2.5f               /* pixels per grid unit */
 #define WORD_ADV (6.0f * WORD_U)  /* letter advance */
 #define WORD_CPS 12.0f            /* letters a second */
+#define WORD_COMMA 0.45f          /* the typist's pause after a comma */
 #define WORD_FADE 1.0f
 #define Z_WORDS 1.0f
 
@@ -958,10 +960,10 @@ static const struct {
   float glow;
   const char *text;
 } words[] = {
-    {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should not was done"},
-    {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should was not"},
-    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "thus something new begins"},
-    {T_WHITE1 - 0.2f, T_FINAL + 6.0f, 246.0f, {0.03f, 0.20f, 0.09f}, 0.0f, "this time it must be different"},
+    {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should not, was done"},
+    {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should, was not"},
+    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "thus the new begins"},
+    {T_WHITE1 - 0.2f, T_FINAL + 6.0f, 246.0f, {0.03f, 0.20f, 0.09f}, 0.0f, "this time, must be different"},
 };
 
 static inline int hexv(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
@@ -1015,8 +1017,10 @@ static void draw_words(void) {
   for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
     if (t < words[w].t0 || t > words[w].t1 + WORD_FADE) continue;
     const int len = (int)strlen(words[w].text);
-    int shown = (int)((t - words[w].t0) * WORD_CPS);
-    shown = shown > len ? len : shown;
+    /* Letters typed by now: one each 1 / WORD_CPS, and a pause after commas. */
+    int shown = 0;
+    for (float due = 1.0f / WORD_CPS; shown < len && due <= t - words[w].t0; shown++)
+      due += 1.0f / WORD_CPS + (words[w].text[shown] == ',' ? WORD_COMMA : 0.0f);
     const float a = 1.0f - clamp01((t - words[w].t1) * (1.0f / WORD_FADE));
     if (!header) {
       xmtrx_turn(1.0f, 0.0f);

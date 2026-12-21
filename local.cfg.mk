@@ -48,9 +48,11 @@ $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a:
 # The intro's music: AICAflow sunrise player files (AFB, AFX), copied into
 # build/intro, which code/modes/intro.c embeds with its fine visualisation
 # (build/intro/sunrise.afv, made by build/tools/afv_fine from the AFX).
-# A pinned copy of the final sunrise (zarathustra/sunrise/tV/h, with the
-# player's hall.h): the player's own folders change while music is tuned.
-APDS_INTRO_MUSIC ?= $(HOME)/projects/dreamcast/apds-intro-music/sunrise-tV-hall
+# The final sunrise (the console-approved render, with the sunrise
+# player's hall reverb, hall.h) lives in assets/intro; point
+# APDS_INTRO_MUSIC at another folder of sunrise.afb + sunrise.afx (+ hall.h)
+# to try another.
+APDS_INTRO_MUSIC ?= assets/intro
 # A folder with a hall.h brings its own reverb (sunrise_hall_program).
 # The copies are refreshed whenever the folder's files differ, so pointing
 # APDS_INTRO_MUSIC elsewhere takes effect even with older files. The fine

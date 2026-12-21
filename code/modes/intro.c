@@ -645,7 +645,7 @@ static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c) {
 static void fog_setup(void) {
   float table[129];
   for (int k = 0; k <= 128; k++) {
-    float zs = k == 128 ? 256.0f : shz_ldexpf(1.0f + (float)(k & 15) * (1.0f / 16.0f), (float)(k >> 4));
+    float zs = k == 128 ? 256.0f : (1.0f + (float)(k & 15) * (1.0f / 16.0f)) * (float)(1u << (k >> 4));
     float dist = shz_divf(FOG_D, zs);
     table[k] = shz_smoothstepf(dist, 5.0f, FOG_FULL);
   }

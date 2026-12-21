@@ -11,7 +11,8 @@
  *
  * The camera starts close to the ground and weaves along the low ground
  * between the heights. Each crescendo lifts it a little, as much as the
- * music rises; on the strongest (bar 19, full organ) it climbs until the
+ * music rises; on the strongest (bar 19, full organ) it climbs, flying on
+ * at the same speed, until the
  * land lies below the horizon and the sun is in full view. The last chord
  * turns the picture white.
  *
@@ -301,10 +302,11 @@ static float climb(float t) {
 }
 
 /* ---------------------------------------------------------------- camera
- * Rows are ROW_D apart in z. The camera flies at V0 rows a second and slows
- * to V1 from the broadening bars. */
+ * Rows are ROW_D apart in z. The camera flies at V0 rows a second all the
+ * way (V1 = V0: no slowing at the end; a smaller V1 would slow it from the
+ * broadening bars). */
 #define V0 6.0f
-#define V1 2.0f
+#define V1 V0
 #define T_SLOW0 T_BROAD
 #define T_SLOW1 (T_TUTTI + 4.0f)
 

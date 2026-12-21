@@ -6,7 +6,11 @@ ENJ_INJECT_QFONT:=1
 SHZ_HOME ?= $(HOME)/projects/dreamcast/sh4zam-latest
 ifneq ($(wildcard $(SHZ_HOME)/build/libsh4zam.a),)
 ENJ_CFLAGS += -I$(SHZ_HOME)/include
-ENJ_LDLIBS += $(SHZ_HOME)/build/libsh4zam.a
+# Its memcpy, memset and memmove replace the C library's across the whole
+# program (KOS, enDjinn and AICAflow too): -u pulls them from the archive,
+# --defsym sends every call there.
+ENJ_LDLIBS += -Wl,-u,_shz_memcpy,-u,_shz_memset,-u,_shz_memmove $(SHZ_HOME)/build/libsh4zam.a \
+	-Wl,--defsym=_memcpy=_shz_memcpy,--defsym=_memset=_shz_memset,--defsym=_memmove=_shz_memmove
 else
 ENJ_LDLIBS +=-lsh4zam
 endif
@@ -44,7 +48,10 @@ $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a:
 # The intro's music: AICAflow sunrise player files (AFB, AFX), copied into
 # build/intro, which code/modes/intro.c embeds with its fine visualisation
 # (assets/intro/sunrise.afv: build/tools/afv_fine sunrise.afx out.afv 128).
-APDS_INTRO_MUSIC ?= $(HOME)/projects/dreamcast/AICAflow-main/examples/sunrise_player/cdrom/aicaflow_sunrise_player
+# A pinned copy (zarathustra/sunrise/room-room_large, 2026-12-21 14:38: its
+# bank leaves room for room_large's ring); the player's own output changes
+# while the music is tuned.
+APDS_INTRO_MUSIC ?= $(HOME)/projects/dreamcast/apds-intro-music/sunrise-1438-room_large
 APDS_INTRO_FILES := $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx
 $(ENJ_BUILDDIR)/intro/%: $(APDS_INTRO_MUSIC)/%
 	@mkdir -p $(@D)

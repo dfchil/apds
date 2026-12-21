@@ -683,6 +683,11 @@ static struct {
 
 static int music_start(void) {
   afx_dsp_program_t program;
+  afx_mem_stats_t ms;
+  if (!afx_mem_stats(&ms))
+    printf("intro: sound RAM base %u limit %u free %u largest %u, bank file %u\n", (unsigned)ms.dynamic_base,
+           (unsigned)ms.asset_limit, (unsigned)ms.free_bytes, (unsigned)ms.largest_free_block,
+           (unsigned)sizeof(music_afb));
   int r = afx_bank_load_memory(&s.bank, music_afb, sizeof(music_afb));
   if (!r) r = afx_bank_flow_upload(&s.bank, music_afx, sizeof(music_afx), &s.flow);
   if (!r && !afx_dsp_program_preset(&program, INTRO_DSP)) r = afx_dsp_scene_program(&program, sizeof(program));

@@ -945,9 +945,9 @@ static const char *const glyph_strokes[128] = {
     ['\''] = "40 43",
 };
 
-#define WORD_U 2.0f               /* pixels per grid unit */
+#define WORD_U 2.5f               /* pixels per grid unit */
 #define WORD_ADV (6.0f * WORD_U)  /* letter advance */
-#define WORD_CPS 16.0f            /* letters a second */
+#define WORD_CPS 12.0f            /* letters a second */
 #define WORD_FADE 1.0f
 #define Z_WORDS 1.0f
 
@@ -958,9 +958,9 @@ static const struct {
   float glow;
   const char *text;
 } words[] = {
-    {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "we did some of the things we shouldn't have"},
-    {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "we didn't do some of the things we should have"},
-    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "starting over"},
+    {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should not was done"},
+    {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should was not"},
+    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "thus something new begins"},
     {T_WHITE1 - 0.2f, T_FINAL + 6.0f, 246.0f, {0.03f, 0.20f, 0.09f}, 0.0f, "this time it must be different"},
 };
 

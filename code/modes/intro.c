@@ -55,6 +55,13 @@ static const uint8_t music_afv[] = {
 };
 #ifndef INTRO_DSP
 #define INTRO_DSP "room_large"
+/* The flow's speed, 256 = as written: AICAflow plays the notes sooner (the
+ * samples, pitch and reverb are unchanged), and the intro's clock (music
+ * time) runs this much faster than the wall clock. */
+#ifndef INTRO_TEMPO_Q8
+#define INTRO_TEMPO_Q8 277 /* 1.08x */
+#endif
+#define INTRO_TEMPO ((float)INTRO_TEMPO_Q8 * (1.0f / 256.0f))
 #endif
 
 /* ---------------------------------------------------------------- timeline
@@ -114,9 +121,12 @@ typedef struct {
 } fkey_t;
 
 /* The sun's centre below (+) or above (-) the horizon, in pixels. */
+/* The sun's centre below the horizon line, pixels: it creeps up through the
+ * dawn and stops at bar 17. From there only the camera's climb shows it:
+ * the far edge of the ground sinks as the camera rises, and the whole disc
+ * stands clear of it from a height of about 8. */
 static const fkey_t sun_keys[] = {
-    {0.0f, 70.0f},   {T_CALL1, 60.0f}, {T_CALL3, 30.0f}, {T_BROAD, 8.0f},
-    {T_TUTTI, -15.0f}, {80.0f, -52.0f},  {T_END, -72.0f},
+    {0.0f, 60.0f}, {T_CALL2, 40.0f}, {T_CALL3, 26.0f}, {T_BROAD, 12.0f},
 };
 /* The dawn glow around the sun (sky and ridge tops). */
 static const fkey_t glow_keys[] = {
@@ -268,8 +278,9 @@ static void music_at(float t, float dt, float *out) {
 #define CLIMB_GAIN 3.2f /* lift per unit of crescendo strength */
 #define HOLD 0.8f       /* seconds at the top of a lift */
 #define FALL 3.5f       /* seconds back down */
-#define H_TOP 8.5f
-#define RISE_S 6.8f     /* the sunrise climb's length */
+#define H_TOP 11.0f
+#define RISE_S 11.0f    /* the sunrise climb's length */
+#define RISE_LEAD 5.0f  /* it starts this long before its crescendo's top */
 #define MAX_STEPS 24
 
 static struct {
@@ -326,7 +337,7 @@ static void climb_setup(void) {
   }
   for (int i = 0; i < step_count; i++) {
     if (i == sunrise) {
-      steps[i].t0 = steps[i].t1 - 0.6f;
+      steps[i].t0 = steps[i].t1 - RISE_LEAD;
       steps[i].t1 = steps[i].t0 + RISE_S;
       steps[i].h = H_TOP;
     } else {
@@ -695,6 +706,7 @@ static int music_start(void) {
   if (!r && !afx_dsp_program_preset(&program, INTRO_DSP)) r = afx_dsp_scene_program(&program, sizeof(program));
   if (!r) r = afx_instance_activate(s.flow, &s.instance);
   if (!r) r = afx_instance_gain(s.instance, 255);
+  if (!r) r = afx_instance_tempo(s.instance, INTRO_TEMPO_Q8);
   for (int i = 0; !r && i < 2000; i++) {
     afx_instance_status_t st;
     int q = afx_instance_status(s.instance, &st);
@@ -962,7 +974,7 @@ static const struct {
 } words[] = {
     {T_CALL1 + 1.0f, T_CALL1 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should not, was done"},
     {T_CALL2 + 1.0f, T_CALL2 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "what should, was not"},
-    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "thus the new begins"},
+    {T_CALL3 + 1.0f, T_CALL3 + 7.2f, 120.0f, {0.45f, 1.0f, 0.55f}, 0.22f, "thus the new, begins"},
     {T_WHITE1 - 0.2f, T_FINAL + 6.0f, 246.0f, {0.03f, 0.20f, 0.09f}, 0.0f, "this time, must be different"},
 };
 
@@ -1113,8 +1125,8 @@ static void intro_updater(void *data) {
   if (!s.started) intro_start();
   uint64_t t0 = timer_ns_gettime64();
 
-  if (s.music_ok) s.t = (float)(int32_t)(afx_status_timer_ticks() - s.start_tick) * (1.0f / 1000.0f);
-  else s.t = (float)(int32_t)(timer_ms_gettime64() - s.clock0_ms) * (1.0f / 1000.0f);
+  if (s.music_ok) s.t = (float)(int32_t)(afx_status_timer_ticks() - s.start_tick) * (INTRO_TEMPO / 1000.0f);
+  else s.t = (float)(int32_t)(timer_ms_gettime64() - s.clock0_ms) * (INTRO_TEMPO / 1000.0f);
   s.t = shz_fmaxf(s.t, 0.0f);
 
   enj_ctrlr_state_t **ctrl = enj_ctrl_get_states();

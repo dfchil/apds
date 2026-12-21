@@ -34,8 +34,8 @@
 #include <aicaflow/bank.h>
 #include <aicaflow/dsp.h>
 #include <aicaflow/host.h>
+#include <sh4zam/shz_sh4zam.h>
 
-#include <math.h>
 #include <stdalign.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -67,7 +67,31 @@ static const uint8_t music_afv[] = {
 #define T_FINAL 83.74f  /* bar 21: the last C */
 #define T_WHITE0 (T_FINAL - 0.3f)
 #define T_WHITE1 (T_FINAL + 1.3f)
+#ifdef INTRO_STOP_AT /* test runs: stop early */
+#define T_END ((float)INTRO_STOP_AT)
+#else
 #define T_END (T_FINAL + 4.5f)
+#endif
+
+/* CPU time by part, summed over a second, for the console log. */
+enum { P_SKY, P_GROUND, P_ROWS, P_ROWCALC, P_ROWSEND, P_TR, P_ROWMAKE, P_CAMERA, P_PARTS };
+static uint64_t prof_sum[P_PARTS], prof_frame, prof_worst;
+static int prof_frames;
+static uint64_t prof_t; /* draw_op's running mark */
+static const char *const prof_name[P_PARTS] __attribute__((unused)) = {"sky", "ground", "rows", "rowcalc", "rowsend", "tr", "rowmake", "camera"};
+static inline uint64_t prof_now(void) { return timer_ns_gettime64(); }
+static inline void prof_add(int part, uint64_t *t) {
+  uint64_t now = prof_now(), d = now - *t;
+  prof_sum[part] += d;
+  prof_frame += d;
+  *t = now;
+}
+/* A part of a part already counted: the sum only. */
+static inline void prof_sub(int part, uint64_t *t) {
+  uint64_t now = prof_now();
+  prof_sum[part] += now - *t;
+  *t = now;
+}
 
 typedef struct {
   float t;
@@ -120,8 +144,8 @@ static float fkey(const fkey_t *k, int n, float t) {
   if (t <= k[0].t) return k[0].v;
   for (int i = 1; i < n; i++) {
     if (t < k[i].t) {
-      float u = (t - k[i - 1].t) / (k[i].t - k[i - 1].t);
-      return k[i - 1].v + (k[i].v - k[i - 1].v) * u;
+      float u = shz_divf(t - k[i - 1].t, k[i].t - k[i - 1].t);
+      return shz_lerpf(k[i - 1].v, k[i].v, u);
     }
   }
   return k[n - 1].v;
@@ -141,33 +165,31 @@ static rgb_t key_rgb(const ckey_t *k, int n, float t) {
       if (t < k[i].t) {
         a = k[i - 1].rgb;
         b = k[i].rgb;
-        u = (t - k[i - 1].t) / (k[i].t - k[i - 1].t);
+        u = shz_divf(t - k[i - 1].t, k[i].t - k[i - 1].t);
         break;
       }
     }
   }
   rgb_t c;
-  c.r = ((float)((a >> 16) & 255) * (1.0f - u) + (float)((b >> 16) & 255) * u) / 255.0f;
-  c.g = ((float)((a >> 8) & 255) * (1.0f - u) + (float)((b >> 8) & 255) * u) / 255.0f;
-  c.b = ((float)(a & 255) * (1.0f - u) + (float)(b & 255) * u) / 255.0f;
+  const float i255 = 1.0f / 255.0f;
+  c.r = shz_lerpf((float)((a >> 16) & 255), (float)((b >> 16) & 255), u) * i255;
+  c.g = shz_lerpf((float)((a >> 8) & 255), (float)((b >> 8) & 255), u) * i255;
+  c.b = shz_lerpf((float)(a & 255), (float)(b & 255), u) * i255;
   return c;
 }
 
-static inline float clamp01(float x) { return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x; }
-static inline float smooth01(float u) {
-  u = clamp01(u);
-  return u * u * (3.0f - 2.0f * u);
-}
+static inline float clamp01(float x) { return shz_saturatef(x); }
+static inline float smooth01(float u) { return shz_smoothstepf(u, 0.0f, 1.0f); }
 
 /* The frame's fade: out of black at the start, into white at the end. */
 static float fade_dark, fade_white;
 
 static float fade_mul = 1.0f, fade_add; /* from fade_dark and fade_white */
 
-static inline uint32_t chan(float x) { return (uint32_t)(clamp01(x * fade_mul + fade_add) * 255.0f + 0.5f); }
+static inline uint32_t chan(float x) { return (uint32_t)(int)shz_fmaf(clamp01(shz_fmaf(x, fade_mul, fade_add)), 255.0f, 0.5f); }
 
 static inline uint32_t argb(float a, rgb_t c) {
-  return ((uint32_t)(clamp01(a) * 255.0f + 0.5f) << 24) | (chan(c.r) << 16) | (chan(c.g) << 8) | chan(c.b);
+  return ((uint32_t)(int)shz_fmaf(clamp01(a), 255.0f, 0.5f) << 24) | (chan(c.r) << 16) | (chan(c.g) << 8) | chan(c.b);
 }
 
 /* ---------------------------------------------------------------- music */
@@ -197,13 +219,13 @@ static void env_setup(void) {
     float top = 0.0f;
     for (int b = 0; b < afv_bands; b++)
       if ((float)v[b] > top) top = (float)v[b];
-    run = run * decay > top ? run * decay : top;
+    run = shz_fmaxf(run * decay, top);
     env[f] = run;
   }
   run = 0.0f;
   for (int f = n - 1; f >= 0; f--) {
-    run = run * decay > env[f] ? run * decay : env[f];
-    env[f] = (run < 30.0f ? 30.0f : run) / 255.0f;
+    run = shz_fmaxf(run * decay, env[f]);
+    env[f] = shz_fmaxf(run, 30.0f) * (1.0f / 255.0f);
   }
 }
 
@@ -218,7 +240,7 @@ static void music_at(float t, float dt, float *out) {
   for (int f = f0; f <= f1; f++) {
     const uint8_t *v = afv_data + f * afv_bands;
     for (int b = 0; b < afv_bands; b++)
-      if ((float)v[b] > raw[b]) raw[b] = (float)v[b];
+      raw[b] = shz_fmaxf(raw[b], (float)v[b]);
   }
   static const float kernel[5] = {0.11f, 0.24f, 0.30f, 0.24f, 0.11f};
   for (int b = 0; b < afv_bands; b++) {
@@ -227,13 +249,14 @@ static void music_at(float t, float dt, float *out) {
       int i = b + k;
       if (i < 0) i = 0;
       if (i >= afv_bands) i = afv_bands - 1;
-      s += raw[i] * kernel[k + 2];
+      s = shz_fmaf(raw[i], kernel[k + 2], s);
     }
-    out[b] = s / 255.0f;
+    out[b] = s * (1.0f / 255.0f);
   }
   int fc = (int)(t * (float)afv_rate);
   fc = fc < 0 ? 0 : fc >= afv_frames || fc >= 6000 ? (afv_frames < 6000 ? afv_frames : 6000) - 1 : fc;
-  for (int b = 0; b < afv_bands; b++) out[b] = clamp01(out[b] / env[fc]);
+  const float inv_env = shz_invf_fsrra(env[fc]);
+  for (int b = 0; b < afv_bands; b++) out[b] = clamp01(out[b] * inv_env);
 }
 
 /* ---------------------------------------------------------------- climb
@@ -261,8 +284,8 @@ static void climb_setup(void) {
   for (int f = 0; f < n; f++) {
     const uint8_t *v = afv_data + f * afv_bands;
     float e = 0.0f;
-    for (int b = 0; b < afv_bands; b++) e += (float)v[b] * (float)v[b];
-    loud[f] = sqrtf(e / (float)afv_bands);
+    for (int b = 0; b < afv_bands; b++) e = shz_fmaf((float)v[b], (float)v[b], e);
+    loud[f] = shz_sqrtf(shz_divf(e, (float)afv_bands));
   }
   /* Running mean over +-30 frames. */
   static float sm[6000];
@@ -271,7 +294,7 @@ static void climb_setup(void) {
   for (int f = 0; f < n; f++) {
     while (hi < f + 30 && hi + 1 < n) sum += loud[++hi];
     while (lo < f - 30) sum -= loud[lo++];
-    sm[f] = sum / (float)(hi - lo + 1);
+    sm[f] = shz_divf(sum, (float)(hi - lo + 1));
     if (sm[f] > top) top = sm[f];
   }
   /* Peaks: the highest point within 2 s either way, above a fifth of the
@@ -289,12 +312,13 @@ static void climb_setup(void) {
     int low = last;
     for (int g = last; g < f; g++)
       if (sm[g] < sm[low]) low = g;
-    steps[step_count].t0 = (float)low / (float)afv_rate;
-    steps[step_count].t1 = (float)f / (float)afv_rate;
-    strength[step_count] = (sm[f] - sm[low]) / top;
+    const float inv_rate = shz_invf_fsrra((float)afv_rate);
+    steps[step_count].t0 = (float)low * inv_rate;
+    steps[step_count].t1 = (float)f * inv_rate;
+    strength[step_count] = shz_divf(sm[f] - sm[low], top);
     /* The sunrise: the strongest before the last chord (which turns the
      * picture white). */
-    if ((float)f / (float)afv_rate < T_FINAL - 2.0f &&
+    if ((float)f * inv_rate < T_FINAL - 2.0f &&
         (sunrise < 0 || sm[f] > sm[(int)(steps[sunrise].t1 * (float)afv_rate + 0.5f)]))
       sunrise = step_count;
     step_count++;
@@ -318,13 +342,13 @@ static float climb(float t) {
   float h = H_START;
   for (int i = 0; i < step_count; i++) {
     if (i == sunrise || steps[i].h <= 0.0f) continue;
-    float up = smooth01((t - steps[i].t0) / (steps[i].t1 - steps[i].t0));
-    float down = smooth01((t - steps[i].t1 - HOLD) / FALL);
-    h += steps[i].h * up * (1.0f - down);
+    float up = shz_smoothstepf(t, steps[i].t0, steps[i].t1);
+    float down = shz_smoothstepf(t, steps[i].t1 + HOLD, steps[i].t1 + HOLD + FALL);
+    h = shz_fmaf(steps[i].h, up * (1.0f - down), h);
   }
   if (sunrise >= 0) {
-    float u = smooth01((t - steps[sunrise].t0) / (steps[sunrise].t1 - steps[sunrise].t0));
-    h += (H_TOP - h) * u;
+    float u = shz_smoothstepf(t, steps[sunrise].t0, steps[sunrise].t1);
+    h = shz_lerpf(h, H_TOP, u);
   }
   return h;
 }
@@ -343,7 +367,7 @@ static float cam_z(float t) {
   const float z0 = V0 * T_SLOW0, span = T_SLOW1 - T_SLOW0;
   if (t < T_SLOW1) {
     float u = t - T_SLOW0;
-    return z0 + V0 * u + (V1 - V0) * u * u / (2.0f * span);
+    return z0 + V0 * u + (V1 - V0) * u * u * (0.5f / span);
   }
   return z0 + (V0 + V1) * 0.5f * span + V1 * (t - T_SLOW1);
 }
@@ -351,7 +375,7 @@ static float cam_z(float t) {
 /* The time the camera is at z (cam_z rises). */
 static float cam_time(float z) {
   float lo = 0.0f, hi = 200.0f;
-  if (z <= 0.0f) return z / V0;
+  if (z <= 0.0f) return z * (1.0f / V0);
   for (int i = 0; i < 30; i++) {
     float mid = (lo + hi) * 0.5f;
     if (cam_z(mid) < z) lo = mid;
@@ -410,21 +434,21 @@ static void sets_make(void) {
     float prev_y = 0.0f;
     for (int tile = 0; tile < TILES; tile++) {
       /* The game's roughness: 5 * (0.3 .. 1.3). */
-      terrain_t *tr = terrain_generate(8, 5.0f * ((float)(rand() % 1000) / 1000.0f + 0.3f), prev_y);
+      terrain_t *tr = terrain_generate(8, 5.0f * ((float)(rand() % 1000) * (1.0f / 1000.0f) + 0.3f), prev_y);
       if (!tr) continue;
       const float x0 = -0.5f * SLICE_W * (float)TILES + SLICE_W * (float)tile;
-      const float w = (float)vid_mode->width, range = tr->max_y - tr->min_y;
+      const float w = (float)vid_mode->width, inv_range = shz_invf_fsrra(tr->max_y - tr->min_y);
       const size_t nv = tr->num_verts;
       for (int i = 0; i < NP; i++) {
         float x = -XMAX + DX * (float)i;
         if (x < x0 || x >= x0 + SLICE_W) continue;
-        float sx = (x - x0) / SLICE_W * w;
+        float sx = (x - x0) * (w / SLICE_W);
         size_t j = 0;
         while (j + 2 < nv && tr->verts[j + 1].x <= sx) j++;
         float xa = tr->verts[j].x, xb = tr->verts[j + 1].x;
-        float u = xb > xa ? (sx - xa) / (xb - xa) : 0.0f;
-        float y = tr->verts[j].y + (tr->verts[j + 1].y - tr->verts[j].y) * clamp01(u);
-        sets[k][i] = clamp01((y - tr->min_y) / range);
+        float u = xb > xa ? shz_divf(sx - xa, xb - xa) : 0.0f;
+        float y = shz_lerpf(tr->verts[j].y, tr->verts[j + 1].y, clamp01(u));
+        sets[k][i] = clamp01((y - tr->min_y) * inv_range);
       }
       prev_y = tr->verts[nv - 1].y;
       free(tr);
@@ -436,7 +460,7 @@ static void sets_make(void) {
 static int set_of(int n) { return (int)(((uint32_t)n * 2654435761u) >> 20) % SETS; }
 /* And how high that block stands: 0.5 .. 1.6. */
 static float set_scale(int n) {
-  return 0.5f + 1.1f * (float)((((uint32_t)n * 2246822519u + 374761393u) >> 12) & 1023u) / 1023.0f;
+  return shz_fmaf(1.1f / 1023.0f, (float)((((uint32_t)n * 2246822519u + 374761393u) >> 12) & 1023u), 0.5f);
 }
 
 static void row_make(row_t *row, int index) {
@@ -454,52 +478,53 @@ static void row_make(row_t *row, int index) {
   /* The game's terrain, from one set to the next. */
   const int block = index / SET_ROWS;
   const float *a = sets[set_of(block)], *b = sets[set_of(block + 1)];
-  const float u = smooth01((float)(index - block * SET_ROWS) / (float)SET_ROWS);
-  const float bs = scale * (set_scale(block) + (set_scale(block + 1) - set_scale(block)) * u);
+  const float u = smooth01((float)(index - block * SET_ROWS) * (1.0f / (float)SET_ROWS));
+  const float bs = scale * shz_lerpf(set_scale(block), set_scale(block + 1), u);
   for (int i = 0; i < NP; i++) {
-    float x = -XMAX + DX * (float)i, ax = fabsf(x);
-    float v = a[i] + (b[i] - a[i]) * u;
-    float h = 0.12f + bs * 1.3f * v * sqrtf(v);
+    float x = -XMAX + DX * (float)i, ax = shz_fabsf(x);
+    float v = shz_lerpf(a[i], b[i], u);
+    float h = shz_fmaf(bs * 1.3f, v * shz_sqrtf(v), 0.12f);
     /* Walls far out at the sides. */
     if (ax > 16.0f) {
-      float w = (ax - 16.0f) / 26.0f;
-      h += wall * (w > 1.0f ? 1.0f : w * w);
+      float w = (ax - 16.0f) * (1.0f / 26.0f);
+      h = shz_fmaf(wall, w > 1.0f ? 1.0f : w * w, h);
     }
     row->h[i] = h;
   }
   for (int i = 0; i < NP; i++) {
-    float ax = fabsf(-XMAX + DX * (float)i), h = row->h[i];
+    float ax = shz_fabsf(-XMAX + DX * (float)i), h = row->h[i];
     if (sound) {
       /* Low bands at |x| = 0.85 XM_DATA, high in the middle; past the low
        * end the lowest band tapers out. */
-      float u = ax / (0.85f * XM_DATA), m;
+      float u = ax * (1.0f / (0.85f * XM_DATA)), m;
       if (u <= 1.0f) {
         float pos = (1.0f - u) * (float)(afv_bands - 1);
         int b = (int)pos;
         float fr = pos - (float)b;
-        m = b + 1 < afv_bands ? bands[b] * (1.0f - fr) + bands[b + 1] * fr : bands[b];
+        m = b + 1 < afv_bands ? shz_lerpf(bands[b], bands[b + 1], fr) : bands[b];
       } else {
-        float taper = 1.0f - (u - 1.0f) / 0.47f;
+        float taper = 1.0f - (u - 1.0f) * (1.0f / 0.47f);
         m = taper > 0.0f ? bands[0] * taper * taper : 0.0f;
       }
-      h += A_MUSIC * sqrtf(m) * sqrtf(sqrtf(m));
+      const float r = shz_sqrtf(m); /* m^0.75 */
+      h = shz_fmaf(A_MUSIC, r * shz_sqrtf(r), h);
     }
-    row->h[i] = h > H_MAX ? H_MAX : h;
+    row->h[i] = shz_fminf(h, H_MAX);
   }
 
   /* The path: the lowest ground within reach of the last row's path. */
   {
     const int reach = (int)(0.5f / DX), half = (int)(0.4f / DX);
-    int c = (int)((last_path_x + XMAX) / DX + 0.5f), best = c;
+    int c = (int)shz_fmaf(last_path_x + XMAX, 1.0f / DX, 0.5f), best = c;
     float best_cost = 1e9f;
     for (int i = c - reach; i <= c + reach; i += 2) {
       if (i - half < 0 || i + half >= NP) continue;
       float x = -XMAX + DX * (float)i;
-      if (fabsf(x) > FLIGHT_X_MAX) continue;
+      if (shz_fabsf(x) > FLIGHT_X_MAX) continue;
       float hi = 0.0f;
       for (int j = i - half; j <= i + half; j += 2)
         if (row->h[j] > hi) hi = row->h[j];
-      float cost = hi + 0.01f * fabsf(x) + 0.05f * fabsf(x - last_path_x);
+      float cost = shz_fmaf(0.05f, shz_fabsf(x - last_path_x), shz_fmaf(0.01f, shz_fabsf(x), hi));
       if (cost < best_cost) {
         best_cost = cost;
         best = i;
@@ -510,12 +535,12 @@ static void row_make(row_t *row, int index) {
 }
 
 static float row_height_at(const row_t *row, float x) {
-  float f = (x + XMAX) / DX;
+  float f = (x + XMAX) * (1.0f / DX);
   int i = (int)f;
   if (i < 0) return row->h[0];
   if (i >= NP - 1) return row->h[NP - 1];
   float u = f - (float)i;
-  return row->h[i] * (1.0f - u) + row->h[i + 1] * u;
+  return shz_lerpf(row->h[i], row->h[i + 1], u);
 }
 
 /* ---------------------------------------------------------------- PVR */
@@ -556,15 +581,27 @@ static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int d
   hdr_ctx(&cxt, PVR_LIST_TR_POLY, false, src, dst, ssel, dsel, depthcmp, false);
 }
 
-/* The camera's roll as a turn of the picture about (roll_cx, HORIZON_Y). */
+/* The camera's roll as a turn of the picture about (roll_cx, HORIZON_Y),
+ * then FSAA's x scale: one XMTRX for every vertex of a list, loaded by
+ * xmtrx_screen() before that list's vertices. */
 static float roll_c = 1.0f, roll_s, roll_cx;
+
+static void xmtrx_screen(void) {
+  const float c = roll_c, sn = roll_s, cx = roll_cx, hy = HORIZON_Y;
+  static shz_mat4x4_t m;
+  m.col[0] = (shz_vec4_t){.x = xs * c, .y = sn, .z = 0.0f, .w = 0.0f};
+  m.col[1] = (shz_vec4_t){.x = -xs * sn, .y = c, .z = 0.0f, .w = 0.0f};
+  m.col[2] = (shz_vec4_t){.x = 0.0f, .y = 0.0f, .z = 1.0f, .w = 0.0f};
+  m.col[3] = (shz_vec4_t){.x = xs * (cx - cx * c + hy * sn), .y = hy - cx * sn - hy * c, .z = 0.0f, .w = 1.0f};
+  shz_xmtrx_load_4x4(&m);
+}
 
 static inline void vtx_uv(float x, float y, float z, float u, float v, uint32_t c, bool eol) {
   pvr_vertex_t *p = (pvr_vertex_t *)pvr_dr_target();
-  const float dx = x - roll_cx, dy = y - HORIZON_Y;
+  const shz_vec4_t o = shz_xmtrx_transform_vec4((shz_vec4_t){.x = x, .y = y, .z = z, .w = 1.0f});
   p->flags = eol ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-  p->x = (roll_cx + dx * roll_c - dy * roll_s) * xs;
-  p->y = HORIZON_Y + dx * roll_s + dy * roll_c;
+  p->x = o.x;
+  p->y = o.y;
   p->z = z;
   p->u = u;
   p->v = v;
@@ -589,9 +626,9 @@ static void quad(float x0, float y0, float x1, float y1, float z, uint32_t c) {
 static void fog_setup(void) {
   float table[129];
   for (int k = 0; k <= 128; k++) {
-    float zs = k == 128 ? 256.0f : ldexpf(1.0f + (float)(k & 15) / 16.0f, k >> 4);
-    float dist = FOG_D / zs;
-    table[k] = smooth01((dist - 5.0f) / (FOG_FULL - 5.0f));
+    float zs = k == 128 ? 256.0f : shz_ldexpf(1.0f + (float)(k & 15) * (1.0f / 16.0f), (float)(k >> 4));
+    float dist = shz_divf(FOG_D, zs);
+    table[k] = shz_smoothstepf(dist, 5.0f, FOG_FULL);
   }
   pvr_fog_table_color(1.0f, 0.0f, 0.0f, 0.0f);
   pvr_fog_far_depth(FOG_D);
@@ -606,16 +643,16 @@ static pvr_ptr_t make_tex(bool disc) {
   static const uint8_t bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
   for (int y = 0; y < 64; y++) {
     for (int x = 0; x < 64; x++) {
-      float dx = ((float)x + 0.5f) / 32.0f - 1.0f, dy = ((float)y + 0.5f) / 32.0f - 1.0f;
-      float r = sqrtf(dx * dx + dy * dy), v;
+      float dx = ((float)x + 0.5f) * (1.0f / 32.0f) - 1.0f, dy = ((float)y + 0.5f) * (1.0f / 32.0f) - 1.0f;
+      float r = shz_sqrtf(shz_fmaf(dx, dx, dy * dy)), v;
       if (disc) {
-        v = smooth01((0.97f - r) / 0.12f);
+        v = 1.0f - shz_smoothstepf(r, 0.85f, 0.97f);
       } else {
         float u = clamp01(1.0f - r);
         v = u * u * u * 0.85f + u * 0.15f;
       }
-      float d = ((float)bayer[y & 3][x & 3] + 0.5f) / 16.0f;
-      int r5 = (int)(v * 31.0f + d), g6 = (int)(v * 63.0f + d);
+      float d = ((float)bayer[y & 3][x & 3] + 0.5f) * (1.0f / 16.0f);
+      int r5 = (int)shz_fmaf(v, 31.0f, d), g6 = (int)shz_fmaf(v, 63.0f, d);
       r5 = r5 > 31 ? 31 : r5;
       g6 = g6 > 63 ? 63 : g6;
       px[y * 64 + x] = (uint16_t)((r5 << 11) | (g6 << 5) | r5);
@@ -716,20 +753,19 @@ static void camera_update(void) {
     if (zc >= Z_DROP && zc < 2.5f) {
       for (float dx = -0.3f; dx <= 0.31f; dx += 0.15f) {
         float h = row_height_at(&rows[r], s.cam_x + dx);
-        if (h > ground) ground = h;
+        ground = shz_fmaxf(ground, h);
       }
     }
   }
   const float old_x = s.cam_x;
-  s.cam_x += (target_x - s.cam_x) * 0.06f;
+  s.cam_x = shz_lerpf(s.cam_x, target_x, 0.06f);
   /* Bank into the sideways moves, like a plane in a turn. */
   float want_roll = -ROLL_K * (s.cam_x - old_x) * 60.0f;
-  want_roll = want_roll > ROLL_MAX ? ROLL_MAX : want_roll < -ROLL_MAX ? -ROLL_MAX : want_roll;
-  s.roll += (want_roll - s.roll) * 0.05f;
-  float want = climb(s.t), floor_h = ground + CLEARANCE;
-  if (want < floor_h) want = floor_h;
-  s.cam_h += (want - s.cam_h) * (want > s.cam_h ? 0.12f : 0.03f);
-  if (s.cam_h < ground + 0.2f) s.cam_h = ground + 0.2f;
+  want_roll = shz_clampf(want_roll, -ROLL_MAX, ROLL_MAX);
+  s.roll = shz_lerpf(s.roll, want_roll, 0.05f);
+  float want = shz_fmaxf(climb(s.t), ground + CLEARANCE);
+  s.cam_h = shz_lerpf(s.cam_h, want, want > s.cam_h ? 0.12f : 0.03f);
+  s.cam_h = shz_fmaxf(s.cam_h, ground + 0.2f);
 }
 
 /* ---------------------------------------------------------------- drawing */
@@ -739,11 +775,11 @@ static void camera_update(void) {
 static float sun_x, sun_y, glow;
 
 /* The dawn glow at a screen point. */
-static rgb_t glow_at(float x, float y) {
+static inline rgb_t glow_at(float x, float y) {
   float dx = x - sun_x, dy = y - sun_y, d2 = dx * dx + dy * dy;
-  float a = glow * 0.55f / (1.0f + d2 * (1.0f / (70.0f * 70.0f)));
-  float b = glow * 0.45f / (1.0f + d2 * (1.0f / (230.0f * 230.0f)));
-  return (rgb_t){a * 1.0f + b * 1.0f, a * 0.8f + b * 0.45f, a * 0.55f + b * 0.3f};
+  float a = glow * 0.55f * shz_invf_fsrra(shz_fmaf(d2, 1.0f / (70.0f * 70.0f), 1.0f));
+  float b = glow * 0.45f * shz_invf_fsrra(shz_fmaf(d2, 1.0f / (230.0f * 230.0f), 1.0f));
+  return (rgb_t){a + b, shz_fmaf(a, 0.8f, b * 0.45f), shz_fmaf(a, 0.55f, b * 0.3f)};
 }
 
 static void draw_op_body(void);
@@ -751,18 +787,21 @@ static void draw_op(void *data) {
   (void)data;
   uint64_t t0 = timer_ns_gettime64();
   draw_op_body();
+  prof_add(P_ROWS, &prof_t);
   s.draw_ms = (float)(timer_ns_gettime64() - t0) * 1e-6f;
   if (s.frames > 2 && s.draw_ms > s.worst_draw_ms) s.worst_draw_ms = s.draw_ms;
 }
 
 static void draw_op_body(void) {
+  prof_t = prof_now();
   const float t = s.t, W = (float)vid_mode->width, H = (float)vid_mode->height, CX = W * 0.5f;
   rgb_t fog = key_rgb(KEYS(fog_keys), t), top = key_rgb(KEYS(sky_keys), t);
   {
     uint32_t f = argb(1.0f, fog);
-    pvr_fog_table_color(1.0f, (float)((f >> 16) & 255) / 255.0f, (float)((f >> 8) & 255) / 255.0f,
-                        (float)(f & 255) / 255.0f);
+    const float n = 1.0f / 255.0f;
+    pvr_fog_table_color(1.0f, (float)((f >> 16) & 255) * n, (float)((f >> 8) & 255) * n, (float)(f & 255) * n);
   }
+  xmtrx_screen();
   const float ch = s.cam_h, cx = s.cam_x;
 
   /* Sky, behind everything, no fog: the gradient plus the glow, as a grid. */
@@ -772,31 +811,38 @@ static void draw_op_body(void) {
   const float SKY_PAD = 200.0f; /* the turned picture needs more than the screen */
   for (int j = 0; j <= GY; j++) {
     for (int i = 0; i <= GX; i++) {
-      float x = -SKY_PAD + (W + 2.0f * SKY_PAD) * (float)i / (float)GX;
+      float x = shz_fmaf((W + 2.0f * SKY_PAD) * (1.0f / (float)GX), (float)i, -SKY_PAD);
       for (int e = 0; e < 2; e++) {
         int row = j + e;
-        float y = row <= GY ? -SKY_PAD + (HORIZON_Y + SKY_PAD) * (float)row / (float)GY : H + SKY_PAD;
-        float m = smooth01(y / (HORIZON_Y * 0.85f));
+        float y = row <= GY ? shz_fmaf((HORIZON_Y + SKY_PAD) * (1.0f / (float)GY), (float)row, -SKY_PAD) : H + SKY_PAD;
+        float m = shz_smoothstepf(y, 0.0f, HORIZON_Y * 0.85f);
         rgb_t g = glow_at(x, y);
-        rgb_t c = {top.r + (fog.r - top.r) * m + g.r, top.g + (fog.g - top.g) * m + g.g,
-                   top.b + (fog.b - top.b) * m + g.b};
+        rgb_t c = {shz_lerpf(top.r, fog.r, m) + g.r, shz_lerpf(top.g, fog.g, m) + g.g,
+                   shz_lerpf(top.b, fog.b, m) + g.b};
         vtx(x, y, Z_SKY, argb(1.0f, c), i == GX && e);
       }
     }
   }
 
+  prof_add(P_SKY, &prof_t);
   /* Ground, rows' curtains and lines: one header, fog from the table. */
   hdr_col(PVR_LIST_OP_POLY, true, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   {
-    const float zn = 0.3f, zf = FOG_D + 10.0f, sn = FOCAL / zn, sf = FOCAL / zf;
+    const float zf = FOG_D + 10.0f, sf = FOCAL / zf;
     const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
-    vtx(-2000.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(W + 2000.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(-2000.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, false);
-    vtx(W + 2000.0f, HORIZON_Y + ch * sn, 1.0f / zn, black, true);
+    /* Wide enough for the roll, and cut at the screen's bottom (+ roll). */
+    const float zn = shz_fmaxf(ch * (FOCAL / (H + 200.0f - HORIZON_Y)), 0.3f), izn = shz_invf_fsrra(zn);
+    vtx(-300.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(W + 300.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
+    vtx(-300.0f, shz_fmaf(ch * FOCAL, izn, HORIZON_Y), izn, black, false);
+    vtx(W + 300.0f, shz_fmaf(ch * FOCAL, izn, HORIZON_Y), izn, black, true);
   }
 
+  prof_add(P_GROUND, &prof_t);
   const float camz = cam_z(t);
+  /* Half the width the rows must cover: the screen turned by the roll
+   * (about the horizon's middle; the bottom is H - HORIZON_Y below it). */
+  const float span_px = CX * roll_c + (H - HORIZON_Y) * shz_fabsf(roll_s) + 16.0f;
   static float px[NP], py[NP];
   static uint32_t ctop[NP], cline[NP];
   const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
@@ -804,68 +850,88 @@ static void draw_op_body(void) {
     const row_t *row = &rows[r];
     const float zc = (float)row->index * ROW_D - camz;
     if (zc < Z_DROP) continue;
-    const float k = FOCAL / zc, iw = 1.0f / zc;
-    const float ground = HORIZON_Y + ch * k;
-    /* Samples about 8 pixels apart on a power-of-two grid of the profile,
-     * around the camera. */
+    const float iw = shz_invf_fsrra(zc), k = FOCAL * iw;
+    /* The curtain need only reach down to where the next row out meets the
+     * ground: everything farther lies above that. A curtain to this row's
+     * own ground line would cover far more tiles (TA time). */
+    const float ground = shz_fminf(shz_fmaf(ch * FOCAL, shz_invf_fsrra(zc + ROW_D), HORIZON_Y), H + 8.0f);
+    /* Samples on a power-of-two grid of the profile, around the camera:
+     * 5..10 pixels apart near the camera, up to twice that in the haze. */
+    const float gap = shz_fmaf(0.25f, zc, 10.0f);
     int step = 1;
-    while (step < 512 && DX * (float)(step * 2) * k <= 12.0f) step <<= 1;
-    const float span = (CX * 1.3f + 12.0f) / k; /* wide enough for the roll */
-    int c = (int)((cx + XMAX) / DX + 0.5f);
+    while (step < 512 && DX * (float)(step * 2) * k <= gap) step <<= 1;
+    const float span = span_px * (zc * (1.0f / FOCAL));
+    int c = (int)shz_fmaf(cx + XMAX, 1.0f / DX, 0.5f);
     c = (c / step) * step;
-    int m = (int)(span / (DX * (float)step)) + 1;
+    int m = (int)shz_divf(span, DX * (float)step) + 1;
     int j0 = -m, j1 = m;
     if (c + j0 * step < 0) j0 = -(c / step);
     if (c + j1 * step > NP - 1) j1 = (NP - 1 - c) / step;
     /* New rows come in at the far end lying flat, inside the haze, and
      * rise as they come out of it. */
-    const float flat = smooth01((Z_DROP + (float)ROWS - 1.5f - zc) / 7.0f);
+    const float flat = smooth01((Z_DROP + (float)ROWS - 1.5f - zc) * (1.0f / 7.0f));
     int n = 0;
     float ymin = 1e9f;
+    uint64_t rt = prof_now();
     for (int j = j0; j <= j1; j++) {
       int i = c + j * step;
+      /* Samples are cache lines apart: fetch a few ahead. */
+      SHZ_PREFETCH(&row->h[i + 4 * step]);
       float x = -XMAX + DX * (float)i;
-      px[n] = CX + k * (x - cx);
-      py[n] = HORIZON_Y + k * (ch - row->h[i] * flat);
-      if (py[n] < ymin) ymin = py[n];
+      px[n] = shz_fmaf(k, x - cx, CX);
+      py[n] = shz_fmaf(k, shz_fmaf(-row->h[i], flat, ch), HORIZON_Y);
+      ymin = shz_fminf(ymin, py[n]);
       rgb_t g = glow_at(px[n], py[n]);
       ctop[n] = argb(1.0f, (rgb_t){g.r * 0.45f, g.g * 0.45f, g.b * 0.45f});
       rgb_t l = LINE_RGB;
-      cline[n] = argb(1.0f, (rgb_t){l.r + g.r * 0.6f, l.g + g.g * 0.6f, l.b + g.b * 0.6f});
+      cline[n] = argb(1.0f, (rgb_t){shz_fmaf(g.r, 0.6f, l.r), shz_fmaf(g.g, 0.6f, l.g), shz_fmaf(g.b, 0.6f, l.b)});
       n++;
     }
+    prof_sub(P_ROWCALC, &rt);
     if (n < 2 || ymin > H + 4.0f) continue;
     /* Curtain: from the line down to the ground. */
     for (int j = 0; j < n; j++) {
       vtx(px[j], py[j], iw, ctop[j], false);
-      vtx(px[j], ground, iw, black, j == n - 1);
+      vtx(px[j], py[j] > ground ? py[j] : ground, iw, black, j == n - 1);
     }
     /* Line, a little nearer than its curtain. */
-    const float hw = 0.55f + 1.2f / zc, lz = iw * 1.004f;
+    const float hw = shz_fmaf(1.2f, iw, 0.55f), lz = iw * 1.004f;
     for (int j = 0; j < n; j++) {
       int a = j > 0 ? j - 1 : j, b = j < n - 1 ? j + 1 : j;
       float dx = px[b] - px[a], dy = py[b] - py[a];
-      float inv = 1.0f / sqrtf(dx * dx + dy * dy + 1e-6f);
-      float nx = -dy * inv * hw, ny = dx * inv * hw;
+      float inv = hw * shz_inv_sqrtf_fsrra(shz_fmaf(dx, dx, shz_fmaf(dy, dy, 1e-6f)));
+      float nx = -dy * inv, ny = dx * inv;
       vtx(px[j] + nx, py[j] + ny, lz, cline[j], false);
       vtx(px[j] - nx, py[j] - ny, lz, cline[j], j == n - 1);
     }
+    prof_sub(P_ROWSEND, &rt);
   }
 }
 
+static void draw_tr_body(void);
 static void draw_tr(void *data) {
   (void)data;
+  uint64_t t = prof_now();
+  draw_tr_body();
+  prof_add(P_TR, &t);
+  if (prof_frame > prof_worst) prof_worst = prof_frame;
+  prof_frame = 0;
+  prof_frames++;
+}
+
+static void draw_tr_body(void) {
   const float W = (float)vid_mode->width, H = (float)vid_mode->height;
   const float bright = fkey(KEYS(sun_bright_keys), s.t);
   if (bright <= 0.0f || !tex_disc || !tex_corona || fade_white >= 1.0f) return;
   const float cr = SUN_R * 3.4f, dr = SUN_R / 0.97f;
   float x0 = sun_x - cr, x1 = sun_x + cr, y0 = sun_y - cr, y1 = sun_y + cr;
   if (y0 > H) return;
-  x0 = x0 < 0.0f ? 0.0f : x0;
-  y0 = y0 < 0.0f ? 0.0f : y0;
-  x1 = x1 > W ? W : x1;
-  y1 = y1 > H ? H : y1;
+  x0 = shz_fmaxf(x0, 0.0f);
+  y0 = shz_fmaxf(y0, 0.0f);
+  x1 = shz_fminf(x1, W);
+  y1 = shz_fminf(y1, H);
   const uint32_t zero = 0x00000000u;
+  xmtrx_screen();
 
   /* 1. S = 0 over the sun's box. */
   hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS, false);
@@ -911,9 +977,9 @@ static void intro_updater(void *data) {
   if (!s.started) intro_start();
   uint64_t t0 = timer_ns_gettime64();
 
-  if (s.music_ok) s.t = (float)(int32_t)(afx_status_timer_ticks() - s.start_tick) / 1000.0f;
-  else s.t = (float)(timer_ms_gettime64() - s.clock0_ms) / 1000.0f;
-  if (s.t < 0.0f) s.t = 0.0f;
+  if (s.music_ok) s.t = (float)(int32_t)(afx_status_timer_ticks() - s.start_tick) * (1.0f / 1000.0f);
+  else s.t = (float)(int32_t)(timer_ms_gettime64() - s.clock0_ms) * (1.0f / 1000.0f);
+  s.t = shz_fmaxf(s.t, 0.0f);
 
   enj_ctrlr_state_t **ctrl = enj_ctrl_get_states();
   bool skip = ctrl[0] && ctrl[0]->button.START == ENJ_BUTTON_DOWN_THIS_FRAME;
@@ -922,21 +988,25 @@ static void intro_updater(void *data) {
     return;
   }
 
+  uint64_t pt = prof_now();
   /* Rows behind the camera make room for new ones at the far end. */
   const float camz = cam_z(s.t);
   for (int r = 0; r < ROWS; r++) {
     if ((float)rows[r].index * ROW_D - camz < Z_DROP) row_make(&rows[r], next_row++);
   }
+  prof_add(P_ROWMAKE, &pt);
   camera_update();
-  fade_dark = s.t < 5.0f ? 1.0f - s.t / 5.0f : 0.0f;
-  fade_white = smooth01((s.t - T_WHITE0) / (T_WHITE1 - T_WHITE0));
+  prof_add(P_CAMERA, &pt);
+  fade_dark = 1.0f - clamp01(s.t * (1.0f / 5.0f));
+  fade_white = shz_smoothstepf(s.t, T_WHITE0, T_WHITE1);
   fade_mul = (1.0f - fade_dark) * (1.0f - fade_white);
   fade_add = fade_white;
   glow = fkey(KEYS(glow_keys), s.t);
   sun_x = (float)vid_mode->width * 0.5f;
   roll_cx = sun_x;
-  roll_c = cosf(s.roll);
-  roll_s = sinf(s.roll);
+  const shz_sincos_t sc = shz_sincosf(s.roll);
+  roll_c = sc.cos;
+  roll_s = sc.sin;
   sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
 
   pvr_set_presort_mode(true);
@@ -953,13 +1023,26 @@ static void intro_updater(void *data) {
     if (render > s.worst_render_ms) s.worst_render_ms = render;
   }
   s.frames++;
+#if defined(APDS_INTRO_EXIT) || defined(APDS_INTRO_LOG)
+  /* Test builds only: the print itself makes its frame late. */
   if ((int)s.t != s.print_second) {
     s.print_second = (int)s.t;
     printf("intro: t=%d fps=%d build=%d us draw=%d us render=%d us frame=%d us vtx=%u late=%d cam x=%d h=%d mm roll=%d mrad\n",
-           s.print_second, (int)(build * 1000.0f), (int)(s.draw_ms * 1000.0f), (int)(st.frame_rate + 0.5f), (int)(st.rnd_last_time / 1000u),
+           s.print_second, (int)(st.frame_rate + 0.5f), (int)(build * 1000.0f), (int)(s.draw_ms * 1000.0f), (int)(st.rnd_last_time / 1000u),
            (int)(st.frame_last_time / 1000u), (unsigned)st.vtx_buffer_used, s.late_frames,
            (int)(s.cam_x * 1000.0f), (int)(s.cam_h * 1000.0f), (int)(s.roll * 1000.0f));
+    if (prof_frames) {
+      printf("intro: cpu us/frame:");
+      for (int i = 0; i < P_PARTS; i++) {
+        printf(" %s=%d", prof_name[i], (int)(prof_sum[i] / 1000u / (uint64_t)prof_frames));
+        prof_sum[i] = 0;
+      }
+      printf(" worst=%d\n", (int)(prof_worst / 1000u));
+      prof_worst = 0;
+      prof_frames = 0;
+    }
   }
+#endif
 }
 
 static enj_mode_t intro_mode = {

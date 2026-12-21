@@ -1,7 +1,15 @@
 ENJ_BASENAME := apds
 ENJ_CFLAGS +=-fms-extensions
 ENJ_INJECT_QFONT:=1
+# sh4zam: a newer build than the installed port when SHZ_HOME names one
+# (its include/ and build/libsh4zam.a), else the port.
+SHZ_HOME ?= $(HOME)/projects/dreamcast/sh4zam-latest
+ifneq ($(wildcard $(SHZ_HOME)/build/libsh4zam.a),)
+ENJ_CFLAGS += -I$(SHZ_HOME)/include
+ENJ_LDLIBS += $(SHZ_HOME)/build/libsh4zam.a
+else
 ENJ_LDLIBS +=-lsh4zam
+endif
 ENJ_FSAA=1
 
 # Sound runs on AICAflow, the submodule: enDjinn adds its headers and links
@@ -54,4 +62,4 @@ build/tools/afv_fine: tools/afv_fine.c $(ENJ_AICAFLOW_DIR)/driver/format/src/cod
 
 # The intro builds with -O2 whatever OPTLEVEL the rest has (it is after
 # enDjinn's -O$(OPTLEVEL) in DEFINES, so it wins).
-$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -O2
+$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -O2 -DNDEBUG

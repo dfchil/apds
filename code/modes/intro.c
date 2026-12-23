@@ -17,13 +17,16 @@
  * land lies below the horizon and the sun is in full view. The last chord
  * turns the picture white.
  *
- * Distance comes from the PVR's fog table: rows fade into a haze whose
- * colour runs from night to dawn. The sky's dawn glow and the light on the
- * ridge tops are vertex colours. The sun itself is added up in the
- * secondary accumulation buffer (S) in a small box, then put on the picture
- * where the depth test lets it (the sky, not the land). TR runs in presort
- * mode while the intro runs, so the S steps keep their order and their own
- * depth tests. */
+ * Distance is a haze, linear from the camera to near the horizon, whose
+ * colour runs from night to dawn and is lit by the sun's glow: rows and
+ * ground take it in their vertex colours (a row lies at one depth), so the
+ * far land melts into the bright sky around the sun. The camera's height
+ * follows a damped spring, and its nose pitches with the climb. The sun
+ * itself is added up in the secondary accumulation buffer (S) in a small
+ * box, then put on the picture where the depth test lets it (the sky, not
+ * the land); while the camera lifts its disc clear of the land, it flares
+ * and burns into the far ridges. TR runs in presort mode while the intro
+ * runs, so the S steps keep their order and their own depth tests. */
 #include <dc/pvr.h>
 #include <dc/video.h>
 #include <enDjinn/enj_enDjinn.h>
@@ -89,11 +92,39 @@ static const uint8_t music_afv[] = {
 #define T_TUTTI 73.31f  /* bar 19: C major, full organ */
 #define T_FINAL 83.74f  /* bar 21: the last C */
 #define T_WHITE0 (T_FINAL - 0.3f)
+#define T_DISC_GONE 75.5f /* the corona hides the disc from here (draw_tr_body) */
 #define T_WHITE1 (T_FINAL + 1.3f)
 #ifdef INTRO_STOP_AT /* test runs: stop early */
 #define T_END ((float)INTRO_STOP_AT)
 #else
 #define T_END (T_FINAL + 7.3f) /* the last words are gone by T_FINAL + 7 */
+#endif
+
+#ifdef APDS_INTRO_SHOTS
+/* pc-enDjinn only: APDS_SHOTS=DIR writes every APDS_SHOT_STEP-th frame
+ * (default 1) from second APDS_SHOT_FROM to APDS_SHOT_TO (wall seconds) as
+ * DIR/NNNNN.ppm, the clock stepping 1/60 s a frame whatever the host's
+ * speed, for videos and side-by-side tuning. */
+#include <pc_endjinn/capture.h>
+static const char *shot_dir;
+static int shot_frame, shot_from, shot_to = 1 << 30, shot_step = 1;
+static void shots_setup(void) {
+  shot_dir = getenv("APDS_SHOTS");
+  const char *e;
+  if ((e = getenv("APDS_SHOT_FROM"))) shot_from = (int)(atof(e) * 60.0f + 0.5f);
+  if ((e = getenv("APDS_SHOT_TO"))) shot_to = (int)(atof(e) * 60.0f + 0.5f);
+  if ((e = getenv("APDS_SHOT_STEP"))) shot_step = atoi(e) > 0 ? atoi(e) : 1;
+}
+static void shot_take(void) {
+  if (!shot_dir) return;
+  if (shot_frame >= shot_from && shot_frame <= shot_to && (shot_frame - shot_from) % shot_step == 0) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%05d.ppm", shot_dir, shot_frame);
+    enj_pc_capture_next_frame(path);
+  }
+  if (shot_frame > shot_to) enj_state_flag_shutdown(NULL);
+  shot_frame++;
+}
 #endif
 
 /* CPU time by part, summed over a second, for the console log. */
@@ -422,6 +453,17 @@ static float cam_time(float z) {
 #define ROLL_K 0.07f     /* roll in radians per unit a second sideways */
 #define ROLL_MAX 0.26f   /* about 15 degrees */
 #define CLEARANCE 0.45f   /* the camera's least height over the land ahead */
+#define LOOK_Z 5.0f       /* rows this far ahead count for the clearance */
+/* The height follows its target as a critically damped spring (angular
+ * frequency, per second): quicker up than down, never a kink. It lags a
+ * ramp by 2 / w, so it aims at the climb that far ahead. */
+#define H_W_UP 2.4f
+#define H_W_DOWN 1.3f
+#define H_LEAD (2.0f / H_W_UP)
+/* Pitch: the nose follows the climb, a fraction of the flight path's angle
+ * (vertical speed over V0), at most PITCH_MAX radians. */
+#define PITCH_K 0.7f
+#define PITCH_MAX 0.12f
 #define LINE_RGB ((rgb_t){0.06f, 0.82f, 0.25f})
 /* Depths (1/w): the PVR clears to 0.0001 (KOS's zclip); the sky lies just
  * in front of that, the sun (Z_SUN) between the sky and the farthest land. */
@@ -613,18 +655,20 @@ static void hdr_txr(pvr_ptr_t tex, int src, int dst, bool ssel, bool dsel, int d
  * then FSAA's x scale: one XMTRX for every vertex of a list, loaded by
  * xmtrx_screen() before that list's vertices. */
 static float roll_c = 1.0f, roll_s, roll_cx;
+/* The pitch as the picture's shift down, pixels (FOCAL * tan, small). */
+static float pitch_dy;
 
-static void xmtrx_turn(float c, float sn) {
+static void xmtrx_turn(float c, float sn, float dy) {
   const float cx = roll_cx, hy = HORIZON_Y;
   static shz_mat4x4_t m;
   m.col[0] = (shz_vec4_t){.x = xs * c, .y = sn, .z = 0.0f, .w = 0.0f};
   m.col[1] = (shz_vec4_t){.x = -xs * sn, .y = c, .z = 0.0f, .w = 0.0f};
   m.col[2] = (shz_vec4_t){.x = 0.0f, .y = 0.0f, .z = 1.0f, .w = 0.0f};
-  m.col[3] = (shz_vec4_t){.x = xs * (cx - cx * c + hy * sn), .y = hy - cx * sn - hy * c, .z = 0.0f, .w = 1.0f};
+  m.col[3] = (shz_vec4_t){.x = xs * (cx - cx * c + hy * sn), .y = hy - cx * sn - hy * c + dy, .z = 0.0f, .w = 1.0f};
   shz_xmtrx_load_4x4(&m);
 }
 
-static void xmtrx_screen(void) { xmtrx_turn(roll_c, roll_s); }
+static void xmtrx_screen(void) { xmtrx_turn(roll_c, roll_s, pitch_dy); }
 
 static inline void vtx_uv(float x, float y, float z, float u, float v, uint32_t c, bool eol) {
   pvr_vertex_t *p = (pvr_vertex_t *)pvr_dr_target();
@@ -663,21 +707,15 @@ static void octagon(float cx, float cy, float r, float z, uint32_t c) {
   }
 }
 
-/* The fog table: entry k starts at 1/w * FOG_D = 2^(k/16) (1 + k%16 / 16),
- * the far end first. */
-#define FOG_D 50.0f
-#define FOG_FULL 40.0f /* rows past this are all haze */
-static void fog_setup(void) {
-  float table[129];
-  for (int k = 0; k <= 128; k++) {
-    float zs = k == 128 ? 256.0f : (1.0f + (float)(k & 15) * (1.0f / 16.0f)) * (float)(1u << (k >> 4));
-    float dist = shz_divf(FOG_D, zs);
-    table[k] = shz_smoothstepf(dist, 5.0f, FOG_FULL);
-  }
-  pvr_fog_table_color(1.0f, 0.0f, 0.0f, 0.0f);
-  pvr_fog_far_depth(FOG_D);
-  pvr_fog_table_custom(table);
-}
+/* The haze: linear in distance, from FOG_NEAR rows ahead (none) to
+ * FOG_FAR (all), just short of the horizon. The rows take it per vertex
+ * (each row lies at one depth), into a haze lit by the sun's glow, so the
+ * sun shines through it, and so does the ground (a grid). The PVR's fog
+ * table cannot do this: it fades to one colour. */
+#define FOG_NEAR 1.0f
+#define FOG_FAR 44.0f
+#define FOG_GLOW 1.0f /* the glow in the haze, as in the sky at the horizon */
+static inline float haze_at(float zc) { return clamp01((zc - FOG_NEAR) * (1.0f / (FOG_FAR - FOG_NEAR))); }
 
 /* Radial 64x64 RGB565 greys, dithered: a soft-edged disc and a corona. */
 static pvr_ptr_t tex_disc, tex_corona;
@@ -690,7 +728,7 @@ static pvr_ptr_t make_tex(bool disc) {
       float dx = ((float)x + 0.5f) * (1.0f / 32.0f) - 1.0f, dy = ((float)y + 0.5f) * (1.0f / 32.0f) - 1.0f;
       float r = shz_sqrtf(shz_fmaf(dx, dx, dy * dy)), v;
       if (disc) {
-        v = 1.0f - shz_smoothstepf(r, 0.85f, 0.97f);
+        v = 1.0f - shz_smoothstepf(r, 0.7f, 0.97f);
       } else {
         float u = clamp01(1.0f - r);
         v = u * u * u * 0.85f + u * 0.15f;
@@ -727,7 +765,10 @@ static struct {
   uint64_t clock0_ms;
   float t;              /* music time, seconds */
   float cam_x, cam_h;   /* camera: sideways and height */
+  float cam_vh;         /* its height's speed, units a second */
   float roll;           /* the picture's turn, radians */
+  float glare;          /* how much of the sun's disc stands clear, smoothed */
+  float pitch;          /* the nose up (+), radians */
   int frames, late_frames;
   float worst_build_ms, worst_render_ms, worst_draw_ms, draw_ms;
   int print_second;
@@ -872,7 +913,6 @@ static void intro_start(void) {
   for (int i = 0; i < ROWS; i++) row_make(&rows[i], next_row++);
   s.cam_x = rows[0].path_x;
   s.cam_h = H_START;
-  fog_setup();
   tex_disc = make_tex(true);
   tex_corona = make_tex(false);
   int r = music_start();
@@ -887,14 +927,15 @@ static void intro_start(void) {
  * front of it. */
 static void camera_update(void) {
   const float camz = cam_z(s.t);
-  float target_x = s.cam_x, ground = 0.0f;
+  float target_x = s.cam_x, ground = 0.0f, near = 0.0f;
   for (int r = 0; r < ROWS; r++) {
     float zc = (float)rows[r].index * ROW_D - camz;
     if (zc >= 2.0f && zc < 3.0f) target_x = rows[r].path_x;
-    if (zc >= Z_DROP && zc < 2.5f) {
+    if (zc >= Z_DROP && zc < LOOK_Z) {
       for (float dx = -0.3f; dx <= 0.31f; dx += 0.15f) {
         float h = row_height_at(&rows[r], s.cam_x + dx);
         ground = shz_fmaxf(ground, h);
+        if (zc < 1.5f) near = shz_fmaxf(near, h);
       }
     }
   }
@@ -904,9 +945,18 @@ static void camera_update(void) {
   float want_roll = -ROLL_K * (s.cam_x - old_x) * 60.0f;
   want_roll = shz_clampf(want_roll, -ROLL_MAX, ROLL_MAX);
   s.roll = shz_lerpf(s.roll, want_roll, 0.05f);
-  float want = shz_fmaxf(climb(s.t), ground + CLEARANCE);
-  s.cam_h = shz_lerpf(s.cam_h, want, want > s.cam_h ? 0.12f : 0.03f);
-  s.cam_h = shz_fmaxf(s.cam_h, ground + 0.2f);
+  float want = shz_fmaxf(climb(s.t + H_LEAD), ground + CLEARANCE);
+  const float dt = 1.0f / 60.0f, w = want > s.cam_h ? H_W_UP : H_W_DOWN;
+  s.cam_vh += dt * shz_fmaf(w * w, want - s.cam_h, -2.0f * w * s.cam_vh);
+  s.cam_h = shz_fmaf(dt, s.cam_vh, s.cam_h);
+  if (s.cam_h < near + 0.2f) { /* never into the land right below */
+    s.cam_h = near + 0.2f;
+    s.cam_vh = shz_fmaxf(s.cam_vh, 0.0f);
+  }
+  /* Soft limit: PITCH_MAX * u / sqrt(1 + u^2). */
+  const float u = PITCH_K * s.cam_vh * (1.0f / (V0 * PITCH_MAX));
+  const float want_pitch = PITCH_MAX * u * shz_inv_sqrtf(shz_fmaf(u, u, 1.0f));
+  s.pitch = shz_lerpf(s.pitch, want_pitch, 0.08f);
 }
 
 /* ---------------------------------------------------------------- drawing */
@@ -919,6 +969,18 @@ static void camera_update(void) {
 #define BURN_NEAR 4.0f
 
 static float sun_x, sun_y, glow;
+/* The land's top (least screen y) in SUN_BINS columns across the sun's
+ * disc, as the last frame drew it: what hides the disc. */
+#define SUN_BINS 8
+static float sun_land[SUN_BINS];
+/* The glare: while the disc stands clear of the land (the camera lifts it
+ * out), the glow swells, the corona grows and burns, and its pane reaches
+ * into the far ridges, before the timed burn of bar 17 takes over. */
+#define GLARE_GAIN 2.5f   /* glare = visible share of the disc * this */
+#define GLARE_GLOW 0.7f   /* glow * (1 + this) with the disc all clear */
+#define GLARE_CORONA 0.3f /* the corona's radius * (1 + this) */
+#define GLARE_ALPHA 0.6f  /* the second corona pass (burn's alpha) */
+#define GLARE_DEPTH 0.62f /* the pane's reach (as burn): about 30 rows */
 
 /* The dawn glow at a screen point. */
 static inline rgb_t glow_at(float x, float y) {
@@ -926,6 +988,21 @@ static inline rgb_t glow_at(float x, float y) {
   float a = glow * 0.55f * shz_invf_fsrra(shz_fmaf(d2, 1.0f / (70.0f * 70.0f), 1.0f));
   float b = glow * 0.45f * shz_invf_fsrra(shz_fmaf(d2, 1.0f / (230.0f * 230.0f), 1.0f));
   return (rgb_t){a + b, shz_fmaf(a, 0.8f, b * 0.45f), shz_fmaf(a, 0.55f, b * 0.3f)};
+}
+
+/* Opaque ARGB from channels the fade is already in. */
+static inline uint32_t pack_rgb(float r, float g, float b) {
+  return 0xff000000u | ((uint32_t)(int)shz_fmaf(clamp01(r), 255.0f, 0.5f) << 16) |
+         ((uint32_t)(int)shz_fmaf(clamp01(g), 255.0f, 0.5f) << 8) | (uint32_t)(int)shz_fmaf(clamp01(b), 255.0f, 0.5f);
+}
+
+/* The ground in the haze: dark land lit a little by the glow g, hazed
+ * by hz into the fog lit by it. */
+#define GROUND_LIT 0.22f
+static inline rgb_t lit_ground(rgb_t g, rgb_t fog, float hz) {
+  return (rgb_t){shz_lerpf(g.r * GROUND_LIT, shz_fmaf(g.r, FOG_GLOW, fog.r), hz),
+                 shz_lerpf(g.g * GROUND_LIT, shz_fmaf(g.g, FOG_GLOW, fog.g), hz),
+                 shz_lerpf(g.b * GROUND_LIT, shz_fmaf(g.b, FOG_GLOW, fog.b), hz)};
 }
 
 static void draw_op_body(void);
@@ -942,11 +1019,6 @@ static void draw_op_body(void) {
   prof_t = prof_now();
   const float t = s.t, W = (float)vid_mode->width, H = (float)vid_mode->height, CX = W * 0.5f;
   rgb_t fog = key_rgb(KEYS(fog_keys), t), top = key_rgb(KEYS(sky_keys), t);
-  {
-    uint32_t f = argb(1.0f, fog);
-    const float n = 1.0f / 255.0f;
-    pvr_fog_table_color(1.0f, (float)((f >> 16) & 255) * n, (float)((f >> 8) & 255) * n, (float)(f & 255) * n);
-  }
   xmtrx_screen();
   const float ch = s.cam_h, cx = s.cam_x;
 
@@ -971,27 +1043,41 @@ static void draw_op_body(void) {
   }
 
   prof_add(P_SKY, &prof_t);
-  /* Ground, rows' curtains and lines: one header, fog from the table. */
-  hdr_col(PVR_LIST_OP_POLY, true, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
+  /* Ground: a grid out to where the haze is whole (past it the rows are
+   * the sky's colour, and the sky shows between them), its haze and the
+   * glow's light in its colours like the rows'. Bands even on screen, so
+   * the depth (1/w) is exact and the haze, linear in distance, close to it. */
+  hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   {
-    const float zf = FOG_D + 10.0f, sf = FOCAL / zf;
-    const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
+    enum { GGX = 16, GGY = 8 };
+    const float yf = shz_fmaf(ch, FOCAL / FOG_FAR, HORIZON_Y);
     /* Wide enough for the roll, and cut at the screen's bottom (+ roll). */
-    const float zn = shz_fmaxf(ch * (FOCAL / (H + 200.0f - HORIZON_Y)), 0.3f), izn = shz_invf_fsrra(zn);
-    vtx(-300.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(W + 300.0f, HORIZON_Y + ch * sf, 1.0f / zf, black, false);
-    vtx(-300.0f, shz_fmaf(ch * FOCAL, izn, HORIZON_Y), izn, black, false);
-    vtx(W + 300.0f, shz_fmaf(ch * FOCAL, izn, HORIZON_Y), izn, black, true);
+    const float zn = shz_fmaxf(ch * (FOCAL / (H + 200.0f - HORIZON_Y)), 0.3f);
+    const float yn = shz_fmaf(ch * FOCAL, shz_invf_fsrra(zn), HORIZON_Y);
+    for (int j = 0; j < GGY; j++) {
+      for (int i = 0; i <= GGX; i++) {
+        const float x = shz_fmaf((W + 600.0f) * (1.0f / (float)GGX), (float)i, -300.0f);
+        for (int e = 0; e < 2; e++) {
+          const float y = shz_lerpf(yf, yn, (float)(j + e) * (1.0f / (float)GGY));
+          const float iw = shz_divf(y - HORIZON_Y, ch * FOCAL), hz = haze_at(shz_invf(iw));
+          vtx(x, y, iw, argb(1.0f, lit_ground(glow_at(x, y), fog, hz)), i == GGX && e);
+        }
+      }
+    }
   }
 
+  /* Rows' curtains and lines: their haze is in their colours. */
+  hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   prof_add(P_GROUND, &prof_t);
   const float camz = cam_z(t);
+  /* The pitch moves the picture: rows that far below the screen show. */
+  const float bottom = H + shz_fabsf(pitch_dy);
   /* Half the width the rows must cover: the screen turned by the roll
    * (about the horizon's middle; the bottom is H - HORIZON_Y below it). */
   const float span_px = CX * roll_c + (H - HORIZON_Y) * shz_fabsf(roll_s) + 16.0f;
   static float px[NP], py[NP];
-  static uint32_t ctop[NP], cline[NP];
-  const uint32_t black = argb(1.0f, (rgb_t){0, 0, 0});
+  static uint32_t ctop[NP], cline[NP], cbot[NP];
+  for (int b = 0; b < SUN_BINS; b++) sun_land[b] = 1e9f;
   for (int r = 0; r < ROWS; r++) {
     const row_t *row = &rows[r];
     const float zc = (float)row->index * ROW_D - camz;
@@ -1000,7 +1086,7 @@ static void draw_op_body(void) {
     /* The curtain need only reach down to where the next row out meets the
      * ground: everything farther lies above that. A curtain to this row's
      * own ground line would cover far more tiles (TA time). */
-    const float ground = shz_fminf(shz_fmaf(ch * FOCAL, shz_invf_fsrra(zc + ROW_D), HORIZON_Y), H + 8.0f);
+    const float ground = shz_fminf(shz_fmaf(ch * FOCAL, shz_invf_fsrra(zc + ROW_D), HORIZON_Y), bottom + 8.0f);
     /* Samples on a power-of-two grid of the profile, around the camera:
      * 5..10 pixels apart near the camera, up to twice that in the haze. */
     const float gap = shz_fmaf(0.25f, zc, 10.0f);
@@ -1016,6 +1102,18 @@ static void draw_op_body(void) {
     /* New rows come in at the far end lying flat, inside the haze, and
      * rise as they come out of it. */
     const float flat = smooth01((Z_DROP + (float)ROWS - 1.5f - zc) * (1.0f / 7.0f));
+    /* The row's haze hz is one for all its samples: each colour is
+     * g * k + f with the haze and the frame's fade folded into k and f.
+     * Unfogged, a curtain's top is 0.45 g, its line LINE_RGB + 0.6 g, its
+     * foot GROUND_LIT g; all go to fog + FOG_GLOW g in the haze. */
+    const float hz = haze_at(zc), nh = 1.0f - hz, gh = FOG_GLOW * hz;
+    const float kt = shz_fmaf(0.45f, nh, gh) * fade_mul, kl = shz_fmaf(0.6f, nh, gh) * fade_mul,
+                kb = shz_fmaf(GROUND_LIT, nh, gh) * fade_mul;
+    const rgb_t fb = {shz_fmaf(fog.r * hz, fade_mul, fade_add), shz_fmaf(fog.g * hz, fade_mul, fade_add),
+                      shz_fmaf(fog.b * hz, fade_mul, fade_add)};
+    const rgb_t fl = {shz_fmaf(shz_fmaf(LINE_RGB.r, nh, fog.r * hz), fade_mul, fade_add),
+                      shz_fmaf(shz_fmaf(LINE_RGB.g, nh, fog.g * hz), fade_mul, fade_add),
+                      shz_fmaf(shz_fmaf(LINE_RGB.b, nh, fog.b * hz), fade_mul, fade_add)};
     int n = 0;
     float ymin = 1e9f;
     uint64_t rt = prof_now();
@@ -1027,18 +1125,27 @@ static void draw_op_body(void) {
       px[n] = shz_fmaf(k, x - cx, CX);
       py[n] = shz_fmaf(k, shz_fmaf(-row->h[i], flat, ch), HORIZON_Y);
       ymin = shz_fminf(ymin, py[n]);
-      rgb_t g = glow_at(px[n], py[n]);
-      ctop[n] = argb(1.0f, (rgb_t){g.r * 0.45f, g.g * 0.45f, g.b * 0.45f});
-      rgb_t l = LINE_RGB;
-      cline[n] = argb(1.0f, (rgb_t){shz_fmaf(g.r, 0.6f, l.r), shz_fmaf(g.g, 0.6f, l.g), shz_fmaf(g.b, 0.6f, l.b)});
+      if (n > 0 && px[n] > sun_x - SUN_R && px[n - 1] < sun_x + SUN_R) {
+        /* The line from the last sample to this one, at the bins' middles. */
+        const float x0 = px[n - 1], inv = shz_invf(shz_fmaxf(px[n] - x0, 0.01f));
+        for (int b = 0; b < SUN_BINS; b++) {
+          const float bx = shz_fmaf((float)b + 0.5f, 2.0f * SUN_R / (float)SUN_BINS, sun_x - SUN_R);
+          if (bx < x0 || bx > px[n]) continue;
+          sun_land[b] = shz_fminf(sun_land[b], shz_lerpf(py[n - 1], py[n], (bx - x0) * inv));
+        }
+      }
+      const rgb_t g = glow_at(px[n], py[n]);
+      ctop[n] = pack_rgb(shz_fmaf(g.r, kt, fb.r), shz_fmaf(g.g, kt, fb.g), shz_fmaf(g.b, kt, fb.b));
+      cline[n] = pack_rgb(shz_fmaf(g.r, kl, fl.r), shz_fmaf(g.g, kl, fl.g), shz_fmaf(g.b, kl, fl.b));
+      cbot[n] = pack_rgb(shz_fmaf(g.r, kb, fb.r), shz_fmaf(g.g, kb, fb.g), shz_fmaf(g.b, kb, fb.b));
       n++;
     }
     prof_sub(P_ROWCALC, &rt);
-    if (n < 2 || ymin > H + 4.0f) continue;
+    if (n < 2 || ymin > bottom + 4.0f) continue;
     /* Curtain: from the line down to the ground. */
     for (int j = 0; j < n; j++) {
       vtx(px[j], py[j], iw, ctop[j], false);
-      vtx(px[j], py[j] > ground ? py[j] : ground, iw, black, j == n - 1);
+      vtx(px[j], py[j] > ground ? py[j] : ground, iw, cbot[j], j == n - 1);
     }
     /* Line, a little nearer than its curtain. */
     const float hw = shz_fmaf(1.2f, iw, 0.55f), lz = iw * 1.004f;
@@ -1162,7 +1269,7 @@ static void draw_words(void) {
       due += 1.0f / WORD_CPS + (words[w].text[shown] == ',' ? WORD_COMMA : 0.0f);
     const float a = 1.0f - clamp01((t - words[w].t1) * (1.0f / WORD_FADE));
     if (!header) {
-      xmtrx_turn(1.0f, 0.0f);
+      xmtrx_turn(1.0f, 0.0f, 0.0f);
       hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_INVSRCALPHA, false, false,
               PVR_DEPTHCMP_ALWAYS, false);
       header = true;
@@ -1202,9 +1309,12 @@ static void draw_tr_body(void) {
    * composite's depth limit comes in from the sky to BURN_NEAR, so the
    * farthest ridges wash out in the glare first, then nearer ones. */
   const float grow = shz_smoothstepf(s.t, T_TUTTI, T_FINAL);
-  const float burn = shz_sqrtf(shz_smoothstepf(s.t, T_BROAD, T_WHITE0));
-  const float cr = SUN_R * shz_lerpf(3.4f, 5.0f, grow), dr = SUN_R / 0.97f;
-  const float z_comp = shz_invf(BURN_FAR * shz_powf(BURN_NEAR / BURN_FAR, burn));
+  const float timed = shz_sqrtf(shz_smoothstepf(s.t, T_BROAD, T_WHITE0));
+  const float burn = shz_fmaxf(timed, GLARE_ALPHA * s.glare);
+  const float reach = shz_fmaxf(timed, GLARE_DEPTH * s.glare);
+  const float cr = SUN_R * shz_lerpf(3.4f, 5.0f, grow) * shz_fmaf(GLARE_CORONA, s.glare * (1.0f - grow), 1.0f),
+              dr = SUN_R / 0.97f;
+  const float z_comp = shz_invf(BURN_FAR * shz_powf(BURN_NEAR / BURN_FAR, reach));
   if (sun_y - cr > H) return;
   xmtrx_screen();
 
@@ -1225,6 +1335,9 @@ static void draw_tr_body(void) {
     hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
     octagon(sun_x, sun_y, cr, z_comp, 0xffffffffu);
   }
+  /* By now the corona has burnt the disc's square white (pc-enDjinn: no
+   * pixel changes from 74.7 s on): the disc's two passes add nothing. */
+  if (s.t >= T_DISC_GONE) return;
   hdr_txr(tex_disc, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
   quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, argb(1.0f, disc));
   hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
@@ -1274,6 +1387,13 @@ static void intro_updater(void *data) {
 
   enj_ctrlr_state_t **ctrl = enj_ctrl_get_states();
   bool skip = ctrl[0] && ctrl[0]->button.START == ENJ_BUTTON_DOWN_THIS_FRAME;
+#ifdef APDS_INTRO_SHOTS
+  if (s.frames == 0) shots_setup();
+  if (shot_dir) {
+    s.t = (float)shot_frame * (INTRO_TEMPO / 60.0f);
+    skip = false;
+  }
+#endif
   if (skip || s.t >= T_END) {
     intro_finish();
     return;
@@ -1292,17 +1412,39 @@ static void intro_updater(void *data) {
   fade_white = shz_smoothstepf(s.t, T_WHITE0, T_WHITE1);
   fade_mul = (1.0f - fade_dark) * (1.0f - fade_white);
   fade_add = fade_white;
-  glow = fkey(KEYS(glow_keys), s.t);
+  {
+    /* Last frame's land against this frame's sun; quick to flare, slow to
+     * fade. */
+    /* The disc's area above the land, bin by bin (a bin's half height at
+     * its middle is sqrt(r^2 - dx^2)). */
+    float seen = 0.0f, all = 0.0f;
+    for (int b = 0; b < SUN_BINS; b++) {
+      const float dx = shz_fmaf((float)b + 0.5f, 2.0f / (float)SUN_BINS, -1.0f) * SUN_R;
+      const float hb = shz_sqrtf(SUN_R * SUN_R - dx * dx);
+      seen = shz_fmaf(hb, clamp01(shz_divf(sun_land[b] - (sun_y - hb), 2.0f * hb)), seen);
+      all += hb;
+    }
+    /* Half the disc in sight is already a full sun. */
+    seen = clamp01(shz_divf(seen, all) * GLARE_GAIN);
+    s.glare = shz_lerpf(s.glare, seen, seen > s.glare ? 0.08f : 0.03f);
+  }
+  glow = fkey(KEYS(glow_keys), s.t) * shz_fmaf(GLARE_GLOW, s.glare, 1.0f);
   sun_x = (float)vid_mode->width * 0.5f;
   roll_cx = sun_x;
   const shz_sincos_t sc = shz_sincosf(s.roll);
   roll_c = sc.cos;
   roll_s = sc.sin;
+  pitch_dy = FOCAL * s.pitch;
   sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
 
   pvr_set_presort_mode(true);
   enj_render_list_add(PVR_LIST_OP_POLY, draw_op, NULL);
   enj_render_list_add(PVR_LIST_TR_POLY, draw_tr, NULL);
+#ifdef APDS_INTRO_SHOTS
+  if (shot_dir)
+    fprintf(stderr, "cam %d %.4f %.4f %.4f %.4f %.4f %.4f\n", shot_frame, s.t, s.cam_h, s.cam_vh, s.pitch, s.roll, s.glare);
+  shot_take();
+#endif
 
   /* Numbers for the console log, once a second. */
   pvr_stats_t st;

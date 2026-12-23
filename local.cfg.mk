@@ -1,6 +1,20 @@
 ENJ_BASENAME := apds
 ENJ_CFLAGS +=-fms-extensions
 ENJ_INJECT_QFONT:=1
+ifeq ($(ENJ_TARGET),pc-endjinn)
+# pc-enDjinn (the Mac or Linux desktop): sh4zam's software back-end, built
+# with cmake -S $(SHZ_HOST) -B $(SHZ_HOST)/build-host -DSHZ_BACKEND=SW, and
+# AICAflow's real firmware on its software AICA (driver/host/host.mk). The
+# intro needs a pc-enDjinn with the PVR's fog table and secondary
+# accumulation buffer. APDS_DEFS=-DAPDS_INTRO_SHOTS adds the intro's frame
+# dumps (APDS_SHOTS, see intro.c).
+APDS_OBJDIR := build/pc-endjinn
+SHZ_HOST ?= $(HOME)/projects/dreamcast/sh4zam-latest
+ENJ_HOST_APP_CPPFLAGS += -fms-extensions -I$(SHZ_HOST)/include $(APDS_DEFS)
+ENJ_LDFLAGS += $(SHZ_HOST)/build-host/libsh4zam.a
+include $(CURDIR)/AICAflow/driver/host/host.mk
+else
+APDS_OBJDIR := $(ENJ_BUILDDIR)
 # sh4zam: a newer build than the installed port when SHZ_HOME names one
 # (its include/ and build/libsh4zam.a), else the port.
 SHZ_HOME ?= $(HOME)/projects/dreamcast/sh4zam-latest
@@ -13,6 +27,7 @@ ENJ_LDLIBS += -Wl,-u,_shz_memcpy,-u,_shz_memset,-u,_shz_memmove $(SHZ_HOME)/buil
 	-Wl,--defsym=_memcpy=_shz_memcpy,--defsym=_memset=_shz_memset,--defsym=_memmove=_shz_memmove
 else
 ENJ_LDLIBS +=-lsh4zam
+endif
 endif
 ENJ_FSAA=1
 
@@ -39,7 +54,7 @@ $(ENJ_BUILDDIR)/sfx/$(1).wav: $(APDS_SFX_SRC_DIR)/$(2)
 endef
 $(foreach s,$(APDS_SFX),$(eval $(call APDS_SFX_RULE,$(call APDS_SFX_FIELD,$(s),1),$(call APDS_SFX_FIELD,$(s),2),$(call APDS_SFX_FIELD,$(s),3))))
 
-$(ENJ_BUILDDIR)/code/sfx/sounds.o: $(APDS_SFX_WAVS) $(ENJ_AICAFLOW_DIR)/firmware/aicaflow.drv
+$(APDS_OBJDIR)/code/sfx/sounds.o: $(APDS_SFX_WAVS) $(ENJ_AICAFLOW_DIR)/firmware/aicaflow.drv
 $(ENJ_BINDIR)/$(ENJ_BASENAME).elf: $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a
 
 $(ENJ_AICAFLOW_DIR)/driver/sh4/libaicaflow_host.a:
@@ -62,7 +77,7 @@ APDS_INTRO_FILES := $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunr
 	$(ENJ_BUILDDIR)/intro/sunrise.afv
 ifneq ($(APDS_INTRO_HALL),)
 APDS_INTRO_FILES += $(ENJ_BUILDDIR)/intro/hall.h
-$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -DINTRO_DSP_HALL -I$(ENJ_BUILDDIR)/intro
+$(APDS_OBJDIR)/code/modes/intro.o: DEFINES += -DINTRO_DSP_HALL -I$(ENJ_BUILDDIR)/intro
 endif
 # A folder with a sunrise.swp holds a song in two parts (AICAflow bank
 # slots, ABI 17): the AFB is the core bank, sunrise.a.afb serves slot 1 up to
@@ -70,7 +85,7 @@ endif
 APDS_INTRO_SWAP := $(wildcard $(APDS_INTRO_MUSIC)/sunrise.swp)
 ifneq ($(APDS_INTRO_SWAP),)
 APDS_INTRO_FILES += $(ENJ_BUILDDIR)/intro/sunrise.a.afb $(ENJ_BUILDDIR)/intro/sunrise.b.afb
-$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -DINTRO_SWAP_MS=$(strip $(shell cat $(APDS_INTRO_SWAP)))
+$(APDS_OBJDIR)/code/modes/intro.o: DEFINES += -DINTRO_SWAP_MS=$(strip $(shell cat $(APDS_INTRO_SWAP)))
 endif
 $(ENJ_BUILDDIR)/intro/sunrise.afb $(ENJ_BUILDDIR)/intro/sunrise.afx \
 		$(ENJ_BUILDDIR)/intro/sunrise.a.afb $(ENJ_BUILDDIR)/intro/sunrise.b.afb: \
@@ -84,7 +99,7 @@ $(ENJ_BUILDDIR)/intro/hall.h: $(APDS_INTRO_HALL) FORCE
 endif
 $(ENJ_BUILDDIR)/intro/sunrise.afv: $(ENJ_BUILDDIR)/intro/sunrise.afx build/tools/afv_fine
 	build/tools/afv_fine $< $@ 128
-$(ENJ_BUILDDIR)/code/modes/intro.o: $(APDS_INTRO_FILES)
+$(APDS_OBJDIR)/code/modes/intro.o: $(APDS_INTRO_FILES)
 .PHONY: FORCE
 FORCE:
 
@@ -99,4 +114,4 @@ build/tools/afv_fine: tools/afv_fine.c $(ENJ_AICAFLOW_DIR)/driver/format/src/cod
 
 # The intro builds with -O2 whatever OPTLEVEL the rest has (it is after
 # enDjinn's -O$(OPTLEVEL) in DEFINES, so it wins).
-$(ENJ_BUILDDIR)/code/modes/intro.o: DEFINES += -O2 -DNDEBUG
+$(APDS_OBJDIR)/code/modes/intro.o: DEFINES += -O2 -DNDEBUG

@@ -78,21 +78,24 @@ static const uint8_t music_afv[] = {
  * samples, pitch and reverb are unchanged), and the intro's clock (music
  * time) runs this much faster than the wall clock. */
 #ifndef INTRO_TEMPO_Q8
-#define INTRO_TEMPO_Q8 277 /* 1.08x */
+#define INTRO_TEMPO_Q8 256 /* as written: the song keeps a 1973 recording's pacing */
 #endif
 #define INTRO_TEMPO ((float)INTRO_TEMPO_Q8 * (1.0f / 256.0f))
 #endif
 
 /* ---------------------------------------------------------------- timeline
- * Bar starts in seconds (sunrise.py: 60 bpm, broadening from bar 17). */
-#define T_CALL1 16.0f   /* bar 5: first trumpet call */
-#define T_CALL2 32.0f   /* bar 9 */
-#define T_CALL3 48.0f   /* bar 13 */
-#define T_BROAD 64.0f   /* bar 17: immer breiter */
-#define T_TUTTI 73.31f  /* bar 19: C major, full organ */
-#define T_FINAL 83.74f  /* bar 21: the last C */
+ * Bar starts in seconds (sunrise.py's MARKS: the pacing of the Berliner
+ * Philharmoniker under Karajan, 1973). */
+#define T_CALL1 15.9f   /* bar 5: first trumpet call */
+#define T_CALL2 35.75f  /* bar 9 */
+#define T_CALL3 55.45f  /* bar 13 */
+#define T_BROAD 75.15f  /* bar 17: immer breiter */
+#define T_TUTTI 87.85f  /* bar 19: C major, full organ */
+#define T_FINAL 99.45f  /* bar 21: the last C */
+/* A share of the way from bar 19 to bar 21. */
+#define T_LATE(u) (T_TUTTI + (u) * (T_FINAL - T_TUTTI))
 #define T_WHITE0 (T_FINAL - 0.3f)
-#define T_DISC_GONE 75.5f /* the corona hides the disc from here (draw_tr_body) */
+#define T_DISC_GONE T_LATE(0.21f) /* the corona hides the disc from here (draw_tr_body) */
 #define T_WHITE1 (T_FINAL + 1.3f)
 #ifdef INTRO_STOP_AT /* test runs: stop early */
 #define T_END ((float)INTRO_STOP_AT)
@@ -178,7 +181,7 @@ static const fkey_t sun_keys[] = {
 /* The dawn glow around the sun (sky and ridge tops). */
 static const fkey_t glow_keys[] = {
     {0.0f, 0.0f},    {12.0f, 0.0f},     {T_CALL1, 0.15f}, {T_CALL2, 0.3f},
-    {T_CALL3, 0.5f}, {T_BROAD, 0.75f},  {T_TUTTI, 1.0f},  {80.0f, 1.3f},
+    {T_CALL3, 0.5f}, {T_BROAD, 0.75f},  {T_TUTTI, 1.0f},  {T_LATE(0.64f), 1.3f},
     {T_FINAL, 1.9f}, {T_WHITE1, 3.0f},
 };
 /* The sun's own brightness in S. */
@@ -250,7 +253,9 @@ static inline uint32_t argb(float a, rgb_t c) {
 }
 
 /* ---------------------------------------------------------------- music */
-/* AFV: 12-byte header, then frames of `bands` bytes at `rate` a second. */
+/* AFV: 12-byte header, then frames of `bands` bytes at `rate` a second. The
+ * per-frame tables below hold AFV_MAX frames: 136 s at 60 a second. */
+#define AFV_MAX 8192
 static int afv_bands, afv_rate, afv_frames;
 static const uint8_t *afv_data;
 
@@ -265,10 +270,10 @@ static void afv_open(void) {
 /* The music's level envelope: each frame's loudest band, held with a decay
  * of half in 3 s forwards and backwards. music_at divides by it, so quiet
  * passages move the land as much as loud ones. */
-static float env[6000];
+static float env[AFV_MAX];
 
 static void env_setup(void) {
-  int n = afv_frames < 6000 ? afv_frames : 6000;
+  int n = afv_frames < AFV_MAX ? afv_frames : AFV_MAX;
   const float decay = 0.99615f; /* 0.5 per 180 frames */
   float run = 0.0f;
   for (int f = 0; f < n; f++) {
@@ -311,7 +316,7 @@ static void music_at(float t, float dt, float *out) {
     out[b] = s * (1.0f / 255.0f);
   }
   int fc = (int)(t * (float)afv_rate);
-  fc = fc < 0 ? 0 : fc >= afv_frames || fc >= 6000 ? (afv_frames < 6000 ? afv_frames : 6000) - 1 : fc;
+  fc = fc < 0 ? 0 : fc >= afv_frames || fc >= AFV_MAX ? (afv_frames < AFV_MAX ? afv_frames : AFV_MAX) - 1 : fc;
   const float inv_env = shz_invf_fsrra(env[fc]);
   for (int b = 0; b < afv_bands; b++) out[b] = clamp01(out[b] * inv_env);
 }
@@ -319,12 +324,18 @@ static void music_at(float t, float dt, float *out) {
 /* ---------------------------------------------------------------- climb
  * The camera's height: a lift for each crescendo, as big as the music's
  * rise into it, found in the AFV's loudness (RMS over the bands, smoothed
- * over a second), that comes down again after it. The strongest one before
- * the last chord is the sunrise: a long climb to H_TOP, which stays. */
-#define H_START 0.75f
-#define CLIMB_GAIN 3.2f /* lift per unit of crescendo strength */
-#define HOLD 0.8f       /* seconds at the top of a lift */
-#define FALL 3.5f       /* seconds back down */
+ * over a second), that swoops down again after it. The first from bar 19
+ * on is the sunrise: a long climb to H_TOP, which stays. */
+#define H_START 0.6f
+#define CLIMB_GAIN 4.0f /* lift per unit of crescendo strength */
+#define HOLD 0.6f       /* seconds at the top of a lift */
+#define FALL 2.2f       /* seconds back down */
+/* The camera's speed follows the music's loudness: SPEED_LO..SPEED_HI times
+ * V0 from silence to the loudest, smoothed over SPEED_SMOOTH frames either
+ * way, never below V0 from bar 19 on (no slowing at the end). */
+#define SPEED_LO 0.7f
+#define SPEED_HI 1.7f
+#define SPEED_SMOOTH 90
 #define H_TOP 11.0f
 #define RISE_S 11.0f    /* the sunrise climb's length */
 #define RISE_LEAD 5.0f  /* it starts this long before its crescendo's top */
@@ -335,9 +346,11 @@ static struct {
 } steps[MAX_STEPS];
 static int step_count, sunrise = -1;
 
+static void speed_setup(const float *loud, int n, float top);
+
 static void climb_setup(void) {
-  static float loud[6000];
-  int n = afv_frames < 6000 ? afv_frames : 6000;
+  static float loud[AFV_MAX];
+  int n = afv_frames < AFV_MAX ? afv_frames : AFV_MAX;
   float top = 0.0f;
   for (int f = 0; f < n; f++) {
     const uint8_t *v = afv_data + f * afv_bands;
@@ -346,7 +359,7 @@ static void climb_setup(void) {
     loud[f] = shz_sqrtf(shz_divf(e, (float)afv_bands));
   }
   /* Running mean over +-30 frames. */
-  static float sm[6000];
+  static float sm[AFV_MAX];
   float sum = 0.0f;
   int lo = 0, hi = -1;
   for (int f = 0; f < n; f++) {
@@ -355,6 +368,7 @@ static void climb_setup(void) {
     sm[f] = shz_divf(sum, (float)(hi - lo + 1));
     if (sm[f] > top) top = sm[f];
   }
+  speed_setup(sm, n, top);
   /* Peaks: the highest point within 2 s either way, above a fifth of the
    * loudest. A lift rises from the quietest point since the last peak. */
   float strength[MAX_STEPS];
@@ -374,11 +388,12 @@ static void climb_setup(void) {
     steps[step_count].t0 = (float)low * inv_rate;
     steps[step_count].t1 = (float)f * inv_rate;
     strength[step_count] = shz_divf(sm[f] - sm[low], top);
-    /* The sunrise: the strongest before the last chord (which turns the
-     * picture white). */
-    if ((float)f * inv_rate < T_FINAL - 2.0f &&
-        (sunrise < 0 || sm[f] > sm[(int)(steps[sunrise].t1 * (float)afv_rate + 0.5f)]))
-      sunrise = step_count;
+    /* The sunrise: the first peak from bar 19 (C major, full organ) on,
+     * before the last chord (which turns the picture white). It is not the
+     * loudest: the 1973 balance holds the final tutti under the organ, so
+     * the climb into bar 17 peaks higher. */
+    const float at = (float)f * inv_rate;
+    if (sunrise < 0 && at >= T_TUTTI - 1.0f && at < T_FINAL - 2.0f) sunrise = step_count;
     step_count++;
     last = f;
   }
@@ -412,22 +427,42 @@ static float climb(float t) {
 }
 
 /* ---------------------------------------------------------------- camera
- * Rows are ROW_D apart in z. The camera flies at V0 rows a second all the
- * way (V1 = V0: no slowing at the end; a smaller V1 would slow it from the
- * broadening bars). */
+ * Rows are ROW_D apart in z. The camera flies about V0 rows a second, faster
+ * as the music swells (speed_setup): z by AFV frame in zt. */
 #define V0 6.0f
-#define V1 V0
-#define T_SLOW0 T_BROAD
-#define T_SLOW1 (T_TUTTI + 4.0f)
+static float zt[AFV_MAX + 1], zt_v; /* z at each AFV frame; the last speed */
+static int zt_n;
+
+static void speed_setup(const float *loud, int n, float top) {
+  static float v[AFV_MAX];
+  const float inv_top = top > 0.0f ? 1.0f / top : 0.0f;
+  for (int f = 0; f < n; f++)
+    v[f] = V0 * shz_lerpf(SPEED_LO, SPEED_HI, clamp01(loud[f] * inv_top));
+  /* Smoothed by a running mean, so the speed never jolts. */
+  static float sv[AFV_MAX];
+  float sum = 0.0f;
+  int lo = 0, hi = -1;
+  for (int f = 0; f < n; f++) {
+    while (hi < f + SPEED_SMOOTH && hi + 1 < n) sum += v[++hi];
+    while (lo < f - SPEED_SMOOTH) sum -= v[lo++];
+    sv[f] = shz_divf(sum, (float)(hi - lo + 1));
+  }
+  const float inv_rate = 1.0f / (float)afv_rate;
+  zt[0] = 0.0f;
+  zt_v = V0;
+  for (int f = 0; f < n; f++) {
+    zt_v = (float)f * inv_rate >= T_TUTTI ? shz_fmaxf(sv[f], V0) : sv[f];
+    zt[f + 1] = shz_fmaf(zt_v, inv_rate, zt[f]);
+  }
+  zt_n = n;
+}
 
 static float cam_z(float t) {
-  if (t < T_SLOW0) return V0 * t;
-  const float z0 = V0 * T_SLOW0, span = T_SLOW1 - T_SLOW0;
-  if (t < T_SLOW1) {
-    float u = t - T_SLOW0;
-    return z0 + V0 * u + (V1 - V0) * u * u * (0.5f / span);
-  }
-  return z0 + (V0 + V1) * 0.5f * span + V1 * (t - T_SLOW1);
+  if (t <= 0.0f || !zt_n) return V0 * t;
+  const float x = t * (float)afv_rate;
+  if (x >= (float)zt_n) return shz_fmaf(zt_v, t - (float)zt_n / (float)afv_rate, zt[zt_n]);
+  const int i = (int)x;
+  return shz_lerpf(zt[i], zt[i + 1], x - (float)i);
 }
 
 /* The time the camera is at z (cam_z rises). */
@@ -449,25 +484,43 @@ static float cam_time(float z) {
 #define ROW_D 1.0f
 #define ROWS 48           /* rows alive at once */
 #define Z_DROP 0.35f      /* a row this close is dropped */
+/* New rows come in at the far end lying flat, inside the haze, and rise
+ * over RISE_ROWS as they come out of it: from RISE_FAR to RISE_FAR - RISE_ROWS. */
+#define RISE_ROWS 7.0f
+/* The planet's radius in rows: the land at distance z lies z^2 / (2 R)
+ * below the camera's level plane, so far ridges come up over the horizon
+ * as the camera nears them; with 150 the sun rises behind the land as it
+ * did over flat land (with the SUN_RIDGE_D shift). 0: flat. */
+#ifndef CURVE_R
+#define CURVE_R 150.0f
+#endif
+#ifndef SUN_RIDGE_D
+#define SUN_RIDGE_D 35.0f
+#endif
+static inline float curve_drop(float z) { return CURVE_R > 0.0f ? z * z * (0.5f / CURVE_R) : 0.0f; }
+#define RISE_FAR (Z_DROP + (float)ROWS - 1.5f)
 #define Z_NOW 2.0f        /* the row this far ahead sounds now */
-#define ROLL_K 0.07f     /* roll in radians per unit a second sideways */
-#define ROLL_MAX 0.26f   /* about 15 degrees */
-#define CLEARANCE 0.45f   /* the camera's least height over the land ahead */
+#define ROLL_K 0.11f     /* roll in radians per unit a second sideways */
+#define ROLL_MAX 0.40f   /* about 23 degrees */
+#define CLEARANCE 0.35f   /* the camera's least height over the land ahead */
 #define LOOK_Z 5.0f       /* rows this far ahead count for the clearance */
 /* The height follows its target as a critically damped spring (angular
  * frequency, per second): quicker up than down, never a kink. It lags a
  * ramp by 2 / w, so it aims at the climb that far ahead. */
 #define H_W_UP 2.4f
-#define H_W_DOWN 1.3f
+#define H_W_DOWN 1.9f
 #define H_LEAD (2.0f / H_W_UP)
 /* Pitch: the nose follows the climb, a fraction of the flight path's angle
  * (vertical speed over V0), at most PITCH_MAX radians. */
-#define PITCH_K 0.7f
-#define PITCH_MAX 0.12f
+#define PITCH_K 0.9f
+#define PITCH_MAX 0.16f
 #define LINE_RGB ((rgb_t){0.06f, 0.82f, 0.25f})
 /* Depths (1/w): the PVR clears to 0.0001 (KOS's zclip); the sky lies just
  * in front of that, the sun (Z_SUN) between the sky and the farthest land. */
 #define Z_SKY 0.0002f
+/* The most a row's samples lie apart near the camera, pixels: their count
+ * is most of the rows' CPU time. */
+#define GAP_PX 12.5f
 
 /* A row's height profile over x in [-XMAX, XMAX], DX apart. */
 #define NP 2049
@@ -532,57 +585,73 @@ static float set_scale(int n) {
   return shz_fmaf(1.1f / 1023.0f, (float)((((uint32_t)n * 2246822519u + 374761393u) >> 12) & 1023u), 0.5f);
 }
 
-static void row_make(row_t *row, int index) {
-  static float bands[256];
-  row->index = index;
-  const float t = cam_time((float)index * ROW_D - Z_NOW);
-  const float tc = t < 0.0f ? 0.0f : t;
+/* A row is made in stages into a spare, one stage a frame (row_step), so
+ * no frame pays for a whole row: the camera passes a row every 6 frames or
+ * more. Stage 0 reads the music, 1-2 lay the terrain, 3-4 put the music on
+ * it, 5 finds the path. */
+#define MAKE_STAGES 6
+static struct {
+  row_t row;
+  int stage; /* the next stage; MAKE_STAGES: ready */
+  bool sound;
+  float scale, wall, bands[256];
+} mk;
 
-  const float scale = fkey(KEYS(land_keys), tc), wall = fkey(KEYS(wall_keys), tc);
-  float dt = cam_time((float)index * ROW_D - Z_NOW + ROW_D * 0.5f) -
-             cam_time((float)index * ROW_D - Z_NOW - ROW_D * 0.5f);
-  bool sound = t >= 0.0f && afv_bands > 1;
-  if (sound) music_at(t, dt, bands);
-
-  /* The game's terrain, from one set to the next. */
-  const int block = index / SET_ROWS;
-  const float *a = sets[set_of(block)], *b = sets[set_of(block + 1)];
-  const float u = smooth01((float)(index - block * SET_ROWS) * (1.0f / (float)SET_ROWS));
-  const float bs = scale * shz_lerpf(set_scale(block), set_scale(block + 1), u);
-  for (int i = 0; i < NP; i++) {
-    float x = -XMAX + DX * (float)i, ax = shz_fabsf(x);
-    float v = shz_lerpf(a[i], b[i], u);
-    float h = shz_fmaf(bs * 1.3f, v * shz_sqrtf(v), 0.12f);
-    /* Walls far out at the sides. */
-    if (ax > 16.0f) {
-      float w = (ax - 16.0f) * (1.0f / 26.0f);
-      h = shz_fmaf(wall, w > 1.0f ? 1.0f : w * w, h);
-    }
-    row->h[i] = h;
-  }
-  for (int i = 0; i < NP; i++) {
-    float ax = shz_fabsf(-XMAX + DX * (float)i), h = row->h[i];
-    if (sound) {
-      /* Low bands at |x| = 0.85 XM_DATA, high in the middle; past the low
-       * end the lowest band tapers out. */
-      float u = ax * (1.0f / (0.85f * XM_DATA)), m;
-      if (u <= 1.0f) {
-        float pos = (1.0f - u) * (float)(afv_bands - 1);
-        int b = (int)pos;
-        float fr = pos - (float)b;
-        m = b + 1 < afv_bands ? shz_lerpf(bands[b], bands[b + 1], fr) : bands[b];
-      } else {
-        float taper = 1.0f - (u - 1.0f) * (1.0f / 0.47f);
-        m = taper > 0.0f ? bands[0] * taper * taper : 0.0f;
+static void row_stage(int stage) {
+  row_t *row = &mk.row;
+  const int index = row->index;
+  if (stage == 0) {
+    const float t = cam_time((float)index * ROW_D - Z_NOW);
+    const float tc = t < 0.0f ? 0.0f : t;
+    mk.scale = fkey(KEYS(land_keys), tc);
+    mk.wall = fkey(KEYS(wall_keys), tc);
+    float dt = cam_time((float)index * ROW_D - Z_NOW + ROW_D * 0.5f) -
+               cam_time((float)index * ROW_D - Z_NOW - ROW_D * 0.5f);
+    mk.sound = t >= 0.0f && afv_bands > 1;
+    if (mk.sound) music_at(t, dt, mk.bands);
+  } else if (stage <= 2) {
+    /* The game's terrain, from one set to the next. */
+    const int i0 = stage == 1 ? 0 : NP / 2, i1 = stage == 1 ? NP / 2 : NP;
+    const int block = index / SET_ROWS;
+    const float *a = sets[set_of(block)], *b = sets[set_of(block + 1)];
+    const float u = smooth01((float)(index - block * SET_ROWS) * (1.0f / (float)SET_ROWS));
+    const float bs = mk.scale * shz_lerpf(set_scale(block), set_scale(block + 1), u);
+    for (int i = i0; i < i1; i++) {
+      float x = -XMAX + DX * (float)i, ax = shz_fabsf(x);
+      float v = shz_lerpf(a[i], b[i], u);
+      float h = shz_fmaf(bs * 1.3f, v * shz_sqrtf(v), 0.12f);
+      /* Walls far out at the sides. */
+      if (ax > 16.0f) {
+        float w = (ax - 16.0f) * (1.0f / 26.0f);
+        h = shz_fmaf(mk.wall, w > 1.0f ? 1.0f : w * w, h);
       }
-      const float r = shz_sqrtf(m); /* m^0.75 */
-      h = shz_fmaf(A_MUSIC, r * shz_sqrtf(r), h);
+      row->h[i] = h;
     }
-    row->h[i] = shz_fminf(h, H_MAX);
-  }
-
-  /* The path: the lowest ground within reach of the last row's path. */
-  {
+  } else if (stage <= 4) {
+    const int i0 = stage == 3 ? 0 : NP / 2, i1 = stage == 3 ? NP / 2 : NP;
+    const float *bands = mk.bands;
+    for (int i = i0; i < i1; i++) {
+      float ax = shz_fabsf(-XMAX + DX * (float)i), h = row->h[i];
+      if (mk.sound) {
+        /* Low bands at |x| = 0.85 XM_DATA, high in the middle; past the low
+         * end the lowest band tapers out. */
+        float u = ax * (1.0f / (0.85f * XM_DATA)), m;
+        if (u <= 1.0f) {
+          float pos = (1.0f - u) * (float)(afv_bands - 1);
+          int b = (int)pos;
+          float fr = pos - (float)b;
+          m = b + 1 < afv_bands ? shz_lerpf(bands[b], bands[b + 1], fr) : bands[b];
+        } else {
+          float taper = 1.0f - (u - 1.0f) * (1.0f / 0.47f);
+          m = taper > 0.0f ? bands[0] * taper * taper : 0.0f;
+        }
+        const float r = shz_sqrtf(m); /* m^0.75 */
+        h = shz_fmaf(A_MUSIC, r * shz_sqrtf(r), h);
+      }
+      row->h[i] = shz_fminf(h, H_MAX);
+    }
+  } else {
+    /* The path: the lowest ground within reach of the last row's path. */
     const int reach = (int)(0.5f / DX), half = (int)(0.4f / DX);
     int c = (int)shz_fmaf(last_path_x + XMAX, 1.0f / DX, 0.5f), best = c;
     float best_cost = 1e9f;
@@ -593,7 +662,7 @@ static void row_make(row_t *row, int index) {
       float hi = 0.0f;
       for (int j = i - half; j <= i + half; j += 2)
         if (row->h[j] > hi) hi = row->h[j];
-      float cost = shz_fmaf(0.05f, shz_fabsf(x - last_path_x), shz_fmaf(0.01f, shz_fabsf(x), hi));
+      float cost = shz_fmaf(0.03f, shz_fabsf(x - last_path_x), shz_fmaf(0.01f, shz_fabsf(x), hi));
       if (cost < best_cost) {
         best_cost = cost;
         best = i;
@@ -601,6 +670,24 @@ static void row_make(row_t *row, int index) {
     }
     row->path_x = last_path_x = -XMAX + DX * (float)best;
   }
+}
+
+/* Start the spare on row number index. */
+static void row_begin(int index) {
+  mk.row.index = index;
+  mk.stage = 0;
+}
+
+/* One stage of the spare, if it is not ready. */
+static void row_step(void) {
+  if (mk.stage < MAKE_STAGES) row_stage(mk.stage++);
+}
+
+/* The spare, finished now, into *row; the next row number starts. */
+static void row_take(row_t *row) {
+  while (mk.stage < MAKE_STAGES) row_step();
+  *row = mk.row;
+  row_begin(next_row++);
 }
 
 static float row_height_at(const row_t *row, float x) {
@@ -823,10 +910,15 @@ static uint32_t rd32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 #define SWAP_CHUNK (128u * 1024u)
-/* sunrise.swp is right at tempo 1.0; at 1.08 A's last release (it runs in
- * wall time) ends at ~63.995 s song time, and B's first note is at 64.536 s:
- * swap 100 ms later. */
+/* sunrise.swp is right at tempo 1.0: A's last release is over by then, and
+ * B's first note comes 0.4 s later (the sunrise player's SWAP_GAP), which
+ * covers streaming B in. A faster tempo stretches A's releases (they run in
+ * wall time) past the mark: swap a little later. */
+#if INTRO_TEMPO_Q8 > 256
 #define SWAP_AT_MS (INTRO_SWAP_MS + 100)
+#else
+#define SWAP_AT_MS INTRO_SWAP_MS
+#endif
 /* Once a frame: at INTRO_SWAP_MS empty slot 1 and free A, then stream B into
  * its room a DMA chunk a frame (afx_bank_load_memory would hold the CPU
  * ~134 ms), and fill slot 2 with it. */
@@ -910,7 +1002,8 @@ static void intro_start(void) {
   next_row = 0;
   last_path_x = 0.0f;
   sets_make();
-  for (int i = 0; i < ROWS; i++) row_make(&rows[i], next_row++);
+  row_begin(next_row++);
+  for (int i = 0; i < ROWS; i++) row_take(&rows[i]);
   s.cam_x = rows[0].path_x;
   s.cam_h = H_START;
   tex_disc = make_tex(true);
@@ -940,11 +1033,11 @@ static void camera_update(void) {
     }
   }
   const float old_x = s.cam_x;
-  s.cam_x = shz_lerpf(s.cam_x, target_x, 0.06f);
+  s.cam_x = shz_lerpf(s.cam_x, target_x, 0.09f);
   /* Bank into the sideways moves, like a plane in a turn. */
   float want_roll = -ROLL_K * (s.cam_x - old_x) * 60.0f;
   want_roll = shz_clampf(want_roll, -ROLL_MAX, ROLL_MAX);
-  s.roll = shz_lerpf(s.roll, want_roll, 0.05f);
+  s.roll = shz_lerpf(s.roll, want_roll, 0.07f);
   float want = shz_fmaxf(climb(s.t + H_LEAD), ground + CLEARANCE);
   const float dt = 1.0f / 60.0f, w = want > s.cam_h ? H_W_UP : H_W_DOWN;
   s.cam_vh += dt * shz_fmaf(w * w, want - s.cam_h, -2.0f * w * s.cam_vh);
@@ -969,10 +1062,21 @@ static void camera_update(void) {
 #define BURN_NEAR 4.0f
 
 static float sun_x, sun_y, glow;
+/* The disc is laid on the picture in SUN_SLICES equal parts at depths over
+ * the far band where new rows rise out of the haze: a row hides the parts
+ * behind it, so a ridge hides the disc bit by bit as it rises, not all at
+ * once as it comes in; a row that has risen hides it all. */
+#define SUN_SLICES 8
+#define SLICE_FAR RISE_FAR
+#define SLICE_NEAR (RISE_FAR - RISE_ROWS)
+static inline float slice_d(int k) {
+  return SLICE_FAR - ((float)k + 0.5f) * ((SLICE_FAR - SLICE_NEAR) / (float)SUN_SLICES);
+}
 /* The land's top (least screen y) in SUN_BINS columns across the sun's
- * disc, as the last frame drew it: what hides the disc. */
+ * disc, per slice (the rows in front of it), as the last frame drew it:
+ * what hides the disc. */
 #define SUN_BINS 8
-static float sun_land[SUN_BINS];
+static float sun_land[SUN_SLICES][SUN_BINS];
 /* The glare: while the disc stands clear of the land (the camera lifts it
  * out), the glow swells, the corona grows and burns, and its pane reaches
  * into the far ridges, before the timed burn of bar 17 takes over. */
@@ -1050,16 +1154,19 @@ static void draw_op_body(void) {
   hdr_col(PVR_LIST_OP_POLY, false, 0, 0, false, false, PVR_DEPTHCMP_GEQUAL, true);
   {
     enum { GGX = 16, GGY = 8 };
-    const float yf = shz_fmaf(ch, FOCAL / FOG_FAR, HORIZON_Y);
+    /* Out to the haze's end, or to the horizon if the planet's curve
+     * hides the ground short of it. */
+    float zf = FOG_FAR;
+    if (CURVE_R > 0.0f) zf = shz_fminf(zf, shz_sqrtf(2.0f * CURVE_R * ch));
     /* Wide enough for the roll, and cut at the screen's bottom (+ roll). */
     const float zn = shz_fmaxf(ch * (FOCAL / (H + 200.0f - HORIZON_Y)), 0.3f);
-    const float yn = shz_fmaf(ch * FOCAL, shz_invf_fsrra(zn), HORIZON_Y);
+    const float iwf = shz_invf(zf), iwn = shz_invf(zn);
     for (int j = 0; j < GGY; j++) {
       for (int i = 0; i <= GGX; i++) {
         const float x = shz_fmaf((W + 600.0f) * (1.0f / (float)GGX), (float)i, -300.0f);
         for (int e = 0; e < 2; e++) {
-          const float y = shz_lerpf(yf, yn, (float)(j + e) * (1.0f / (float)GGY));
-          const float iw = shz_divf(y - HORIZON_Y, ch * FOCAL), hz = haze_at(shz_invf(iw));
+          const float iw = shz_lerpf(iwf, iwn, (float)(j + e) * (1.0f / (float)GGY)), z = shz_invf(iw);
+          const float y = shz_fmaf(FOCAL * iw, ch + curve_drop(z), HORIZON_Y), hz = haze_at(z);
           vtx(x, y, iw, argb(1.0f, lit_ground(glow_at(x, y), fog, hz)), i == GGX && e);
         }
       }
@@ -1077,19 +1184,25 @@ static void draw_op_body(void) {
   const float span_px = CX * roll_c + (H - HORIZON_Y) * shz_fabsf(roll_s) + 16.0f;
   static float px[NP], py[NP];
   static uint32_t ctop[NP], cline[NP], cbot[NP];
-  for (int b = 0; b < SUN_BINS; b++) sun_land[b] = 1e9f;
+  for (int k = 0; k < SUN_SLICES; k++)
+    for (int b = 0; b < SUN_BINS; b++) sun_land[k][b] = 1e9f;
   for (int r = 0; r < ROWS; r++) {
     const row_t *row = &rows[r];
     const float zc = (float)row->index * ROW_D - camz;
     if (zc < Z_DROP) continue;
     const float iw = shz_invf_fsrra(zc), k = FOCAL * iw;
+    /* The disc's slices this row stands in front of. */
+    int hides = 0;
+    while (hides < SUN_SLICES && slice_d(hides) > zc) hides++;
     /* The curtain need only reach down to where the next row out meets the
      * ground: everything farther lies above that. A curtain to this row's
      * own ground line would cover far more tiles (TA time). */
-    const float ground = shz_fminf(shz_fmaf(ch * FOCAL, shz_invf_fsrra(zc + ROW_D), HORIZON_Y), bottom + 8.0f);
+    const float ground = shz_fminf(shz_fmaf(FOCAL * shz_invf_fsrra(zc + ROW_D), ch + curve_drop(zc + ROW_D), HORIZON_Y), bottom + 8.0f);
+    const float drop = ch + curve_drop(zc);
     /* Samples on a power-of-two grid of the profile, around the camera:
-     * 5..10 pixels apart near the camera, up to twice that in the haze. */
-    const float gap = shz_fmaf(0.25f, zc, 10.0f);
+     * GAP_PX / 2..GAP_PX pixels apart near the camera, up to twice that in
+     * the haze. */
+    const float gap = shz_fmaf(0.25f, zc, GAP_PX);
     int step = 1;
     while (step < 512 && DX * (float)(step * 2) * k <= gap) step <<= 1;
     const float span = span_px * (zc * (1.0f / FOCAL));
@@ -1101,7 +1214,7 @@ static void draw_op_body(void) {
     if (c + j1 * step > NP - 1) j1 = (NP - 1 - c) / step;
     /* New rows come in at the far end lying flat, inside the haze, and
      * rise as they come out of it. */
-    const float flat = smooth01((Z_DROP + (float)ROWS - 1.5f - zc) * (1.0f / 7.0f));
+    const float flat = smooth01((RISE_FAR - zc) * (1.0f / RISE_ROWS));
     /* The row's haze hz is one for all its samples: each colour is
      * g * k + f with the haze and the frame's fade folded into k and f.
      * Unfogged, a curtain's top is 0.45 g, its line LINE_RGB + 0.6 g, its
@@ -1123,15 +1236,16 @@ static void draw_op_body(void) {
       SHZ_PREFETCH(&row->h[i + 4 * step]);
       float x = -XMAX + DX * (float)i;
       px[n] = shz_fmaf(k, x - cx, CX);
-      py[n] = shz_fmaf(k, shz_fmaf(-row->h[i], flat, ch), HORIZON_Y);
+      py[n] = shz_fmaf(k, shz_fmaf(-row->h[i], flat, drop), HORIZON_Y);
       ymin = shz_fminf(ymin, py[n]);
-      if (n > 0 && px[n] > sun_x - SUN_R && px[n - 1] < sun_x + SUN_R) {
+      if (hides && n > 0 && px[n] > sun_x - SUN_R && px[n - 1] < sun_x + SUN_R) {
         /* The line from the last sample to this one, at the bins' middles. */
         const float x0 = px[n - 1], inv = shz_invf(shz_fmaxf(px[n] - x0, 0.01f));
         for (int b = 0; b < SUN_BINS; b++) {
           const float bx = shz_fmaf((float)b + 0.5f, 2.0f * SUN_R / (float)SUN_BINS, sun_x - SUN_R);
           if (bx < x0 || bx > px[n]) continue;
-          sun_land[b] = shz_fminf(sun_land[b], shz_lerpf(py[n - 1], py[n], (bx - x0) * inv));
+          const float y = shz_lerpf(py[n - 1], py[n], (bx - x0) * inv);
+          for (int q = 0; q < hides; q++) sun_land[q][b] = shz_fminf(sun_land[q][b], y);
         }
       }
       const rgb_t g = glow_at(px[n], py[n]);
@@ -1323,9 +1437,11 @@ static void draw_tr_body(void) {
    * 2. P += S where nothing nearer than z_comp is: the sky, and at the
    *    climax the land beyond the burn's reach,
    * 3. while burning, P += S * burn (S's alpha) once more,
-   * 4. S = disc over its square (the texture's corners are black),
-   * 5. P += S on the sky only: the land hides the disc, the burn only
-   *    lays the corona's glare on it. */
+   * 4. S = disc over its square (the texture's corners are black), its
+   *    alpha a slice's share,
+   * 5. P += S * alpha once a slice, each where nothing nearer than its
+   *    depth is: the land hides the disc as it comes out of the haze, the
+   *    burn only lays the corona's glare on it. */
   const rgb_t disc = {1.0f * bright * 1.3f, 0.9f * bright * 1.3f, 0.7f * bright * 1.3f};
   hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
   octagon(sun_x, sun_y, cr, Z_SUN, argb(burn, (rgb_t){1.0f * bright, 0.62f * bright, 0.36f * bright}));
@@ -1339,9 +1455,10 @@ static void draw_tr_body(void) {
    * pixel changes from 74.7 s on): the disc's two passes add nothing. */
   if (s.t >= T_DISC_GONE) return;
   hdr_txr(tex_disc, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
-  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, argb(1.0f, disc));
-  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
-  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, 0xffffffffu);
+  quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, Z_SUN, argb(1.0f / (float)SUN_SLICES, disc));
+  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+  for (int k = 0; k < SUN_SLICES; k++)
+    quad(sun_x - dr, sun_y - dr, sun_x + dr, sun_y + dr, 1.0f / slice_d(k), 0xffffffffu);
 }
 
 /* ---------------------------------------------------------------- mode */
@@ -1403,8 +1520,9 @@ static void intro_updater(void *data) {
   /* Rows behind the camera make room for new ones at the far end. */
   const float camz = cam_z(s.t);
   for (int r = 0; r < ROWS; r++) {
-    if ((float)rows[r].index * ROW_D - camz < Z_DROP) row_make(&rows[r], next_row++);
+    if ((float)rows[r].index * ROW_D - camz < Z_DROP) row_take(&rows[r]);
   }
+  row_step();
   prof_add(P_ROWMAKE, &pt);
   camera_update();
   prof_add(P_CAMERA, &pt);
@@ -1421,8 +1539,9 @@ static void intro_updater(void *data) {
     for (int b = 0; b < SUN_BINS; b++) {
       const float dx = shz_fmaf((float)b + 0.5f, 2.0f / (float)SUN_BINS, -1.0f) * SUN_R;
       const float hb = shz_sqrtf(SUN_R * SUN_R - dx * dx);
-      seen = shz_fmaf(hb, clamp01(shz_divf(sun_land[b] - (sun_y - hb), 2.0f * hb)), seen);
-      all += hb;
+      for (int q = 0; q < SUN_SLICES; q++)
+        seen = shz_fmaf(hb, clamp01(shz_divf(sun_land[q][b] - (sun_y - hb), 2.0f * hb)), seen);
+      all += hb * (float)SUN_SLICES;
     }
     /* Half the disc in sight is already a full sun. */
     seen = clamp01(shz_divf(seen, all) * GLARE_GAIN);
@@ -1436,6 +1555,9 @@ static void intro_updater(void *data) {
   roll_s = sc.sin;
   pitch_dy = FOCAL * s.pitch;
   sun_y = HORIZON_Y + fkey(KEYS(sun_keys), s.t);
+  /* The keys were set over flat land: the curve lowers the far ridges the
+   * sun rises behind (about SUN_RIDGE_D rows out) by as much. */
+  sun_y += FOCAL * curve_drop(SUN_RIDGE_D) * (1.0f / SUN_RIDGE_D);
 
   pvr_set_presort_mode(true);
   enj_render_list_add(PVR_LIST_OP_POLY, draw_op, NULL);

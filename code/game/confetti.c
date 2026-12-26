@@ -20,9 +20,10 @@ confetti_cluster_t *confetti_create(shz_vec2_t position, enj_color_t color_src,
   new_confetti->particles = (confetti_particle_t *)(new_confetti + 1);
   for (int i = 0; i < num_particles; i++) {
     float velocity_angle = (float)(50 + rand() % 80) * (3.14159f / 180.0f);
-    new_confetti->particles[i].rotation = shz_vec3_normalize(
-        (shz_vec3_t){rand() % 6283 / 1000.0f, rand() % 6283 / 1000.0f,
-                     rand() % 6283 / 10000.0f});
+    new_confetti->particles[i].rotation =
+        shz_vec3_normalize((shz_vec3_t){.x = rand() % 6283 / 1000.0f,
+                                        .y = rand() % 6283 / 1000.0f,
+                                        .z = rand() % 6283 / 10000.0f});
     new_confetti->particles[i].start_angle = (float)(rand() % 6283) / 1000.0f;
 
     shz_sincos_t angle_sincos = shz_sincosf(velocity_angle);
@@ -34,7 +35,8 @@ confetti_cluster_t *confetti_create(shz_vec2_t position, enj_color_t color_src,
 
     // new_confetti->particles[i].rotation = 0.0f;
     int cr_speed = rand() % 3000;
-    new_confetti->particles[i].rotation_speed = (6.0f + cr_speed / 1000.0f) * (rand() & 1 ? 1.0f : -1.0f);
+    new_confetti->particles[i].rotation_speed =
+        (6.0f + cr_speed / 1000.0f) * (rand() & 1 ? 1.0f : -1.0f);
   }
   new_confetti->color_src = color_src;
   new_confetti->color_dst = color_dst;

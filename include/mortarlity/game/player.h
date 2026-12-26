@@ -39,7 +39,7 @@ typedef struct game_player_s {
       uint8_t right : 1;
       uint8_t bottom : 1;
       uint8_t reserved : 5;
-    }
+    };
   } aim_exit_screen;
   union {
     uint8_t raw;
@@ -49,9 +49,8 @@ typedef struct game_player_s {
       uint8_t stuck_on_acent : 1;  // hit vertical obstacle going up
       uint8_t stuck_on_decent : 1; // means terrain is shadowed by an obstacle
       uint8_t reserved : 3;
-    }
+    };
   } aim_flags;
-
 } game_player_t;
 
 void player_initialize(int player_index, void *scene);

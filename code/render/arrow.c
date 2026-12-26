@@ -87,7 +87,7 @@ void _render_arrow_OP(void *data) {
         av_inst, NUM_ARROW_VERTICES,
         &(shz_vec3_t){
             .x = offset_x, .y = player->position.y, .z = -100.0f * fillheight},
-        line_thickness, player->color.contrast, PVR_LIST_OP_POLY, zvalues);
+        line_thickness, player->color.contrast, PVR_LIST_OP_POLY, (float *)zvalues);
   }
 }
 

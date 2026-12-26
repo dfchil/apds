@@ -31,6 +31,6 @@ float collision_player_line(game_player_t* player, shz_vec2_t* line_start,
       .x = 13.0f,
       .y = 0.0f,
   };
-  return collision_line_line(&player_roof_start, &player_roof_vec,
+  return collision_line_line((shz_vec2_t *)&player_roof_start, (shz_vec2_t *)&player_roof_vec,
                                line_start, line_vec);
 }

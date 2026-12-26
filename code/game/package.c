@@ -82,7 +82,7 @@ int package_update(pkg_t *pkg, float delta_time) {
     shz_vec2_t delta = shz_vec2_scale(pkg->velocity, time_step);
 
     for (int p = 0; p < scene->num_players; p++) {
-      game_player_t *player = &scene->players[p];
+      game_player_t *player = (game_player_t *)&scene->players[p];
 
       float collision_t =
           collision_player_line(player, &pkg->position, &delta);

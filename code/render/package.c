@@ -7,11 +7,11 @@
 #define PKG_Z 3.0f
 
 // clang-format off
-alignas(32) static const shz_vec4_t pgk_mdl[4] = {
-    {-PKG_HALF_SIZE, -PKG_HALF_SIZE, 0.0f, 1.0f},
-    { PKG_HALF_SIZE, -PKG_HALF_SIZE, 0.0f, 1.0f},
-    { PKG_HALF_SIZE,  PKG_HALF_SIZE, 0.0f, 1.0f},
-    {-PKG_HALF_SIZE,  PKG_HALF_SIZE, 0.0f, 1.0f},
+alignas(32) static const shz_vec4_t pgk_mdl[] = {
+    {.x = -PKG_HALF_SIZE, .y = -PKG_HALF_SIZE, .z = 0.0f, .w = 1.0f},
+    {.x =  PKG_HALF_SIZE, .y = -PKG_HALF_SIZE, .z = 0.0f, .w = 1.0f},
+    {.x =  PKG_HALF_SIZE, .y =  PKG_HALF_SIZE, .z = 0.0f, .w = 1.0f},
+    {.x = -PKG_HALF_SIZE, .y =  PKG_HALF_SIZE, .z = 0.0f, .w = 1.0f},
 };
 // clang-format on
 
@@ -19,9 +19,6 @@ void _render_package_TR(void *data) {
   pkg_t *pkg = (pkg_t *)data;
   enj_color_t pkg_color = pkg->origin->color.primary;
   enj_color_t trail_color = pkg->origin->color.primary;
-
-  pvr_dr_state_t state;
-  pvr_dr_init(&state);
 
   pvr_sprite_cxt_t cxt;
   pvr_sprite_cxt_col(&cxt, PVR_LIST_TR_POLY);
@@ -34,22 +31,19 @@ void _render_package_TR(void *data) {
       ((float)((scene_t *)pkg->origin->scene)->offset_x + pkg->position.x) *
           ENJ_XSCALE,
       vid_mode->height - pkg->position.y, PKG_Z);
-  shz_xmtrx_apply_scale(ENJ_XSCALE, -1.0f, 1.0f);
-  float delta_angle = pkg->velocity.x != 0.0f || pkg->velocity.y != 0.0f
-                          ? shz_atan2f(pkg->velocity.y, pkg->velocity.x)
-                          : 0.0f;
+  shz_xmtrx_scale_3x3(ENJ_XSCALE, -1.0f, 1.0f);
 
   alignas(32) float pgk_corners[4][3];
   for (int c = 0; c < 4; c++) {
     shz_vec3_deref(pgk_corners[c]) =
         render_perspective_div(shz_xmtrx_transform_vec4(pgk_mdl[c]));
   }
-  enj_draw_sprite(pgk_corners, &state, &hdr_s, NULL);
+  enj_draw_sprite((float (*)[3])pgk_corners, &hdr_s, NULL);
 
   pvr_poly_cxt_t cxt_poly;
   pvr_poly_cxt_col(&cxt_poly, PVR_LIST_TR_POLY);
   cxt_poly.gen.culling = PVR_CULLING_NONE;
-  pvr_poly_hdr_t *hdr_pp = (pvr_poly_hdr_t *)pvr_dr_target(state);
+  pvr_poly_hdr_t *hdr_pp = (pvr_poly_hdr_t *)pvr_dr_target();
   pvr_poly_compile(hdr_pp, &cxt_poly);
   pvr_dr_commit(hdr_pp);
 
@@ -77,7 +71,7 @@ void _render_package_TR(void *data) {
 
     shz_vec2_t dir = shz_vec2_normalize(shz_vec2_sub(*to, *from));
 
-    pvr_vertex_t *vert = (pvr_vertex_t *)pvr_dr_target(state);
+    pvr_vertex_t *vert = (pvr_vertex_t *)pvr_dr_target();
 
     vert->flags = PVR_CMD_VERTEX;
     shz_vec3_deref(&(vert->x)) =
@@ -87,7 +81,7 @@ void _render_package_TR(void *data) {
     vert->argb = trail_color.raw;
     pvr_dr_commit(vert);
 
-    vert = (pvr_vertex_t *)pvr_dr_target(state);
+    vert = (pvr_vertex_t *)pvr_dr_target();
     vert->flags = last_vert_pair ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
     shz_vec3_deref(&(vert->x)) =
         render_perspective_div(shz_xmtrx_transform_vec4(
@@ -99,8 +93,6 @@ void _render_package_TR(void *data) {
       break;
     }
   }
-  pvr_dr_finish();
-
   // enj_color_t shadow_color = pkg->origin->color.primary;
   // shadow_color.a = 255;
 

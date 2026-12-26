@@ -806,6 +806,53 @@ static void octagon(float cx, float cy, float r, float z, uint32_t c) {
   }
 }
 
+/* The octagon as a fan: its centre at depth zc, its rim at zr (1/w is
+ * linear on the screen in between). */
+static void octagon_fan(float cx, float cy, float r, float zc, float zr, uint32_t c) {
+  const float a = r * 0.41421356f; /* r tan(22.5) */
+  const float px[9] = {-a, a, r, r, a, -a, -r, -r, -a};
+  const float py[9] = {-r, -r, -a, a, r, r, a, -a, -r};
+  const float half = shz_divf(0.5f, r);
+  for (int k = 0; k < 8; k++) {
+    vtx_uv(cx, cy, zc, 0.5f, 0.5f, c, false);
+    vtx_uv(cx + px[k], cy + py[k], zr, shz_fmaf(px[k], half, 0.5f), shz_fmaf(py[k], half, 0.5f), c, false);
+    vtx_uv(cx + px[k + 1], cy + py[k + 1], zr, shz_fmaf(px[k + 1], half, 0.5f), shz_fmaf(py[k + 1], half, 0.5f), c, true);
+  }
+}
+
+/* The part of octagon_fan above (lower false) or below y = ys. */
+static void octagon_fan_part(float cx, float cy, float r, float zc, float zr, float ys, bool lower, uint32_t c) {
+  const float a = r * 0.41421356f;
+  const float px[9] = {-a, a, r, r, a, -a, -r, -r, -a};
+  const float py[9] = {-r, -r, -a, a, r, r, a, -a, -r};
+  const float half = shz_divf(0.5f, r);
+  for (int k = 0; k < 8; k++) {
+    /* x, y, z per corner; u, v follow from x, y. */
+    float tx[3] = {cx, cx + px[k], cx + px[k + 1]}, ty[3] = {cy, cy + py[k], cy + py[k + 1]}, tz[3] = {zc, zr, zr};
+    float ox[4], oy[4], oz[4];
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+      const int j = i == 2 ? 0 : i + 1;
+      const bool in_i = lower ? ty[i] >= ys : ty[i] < ys, in_j = lower ? ty[j] >= ys : ty[j] < ys;
+      if (in_i) {
+        ox[n] = tx[i]; oy[n] = ty[i]; oz[n] = tz[i]; n++;
+      }
+      if (in_i != in_j) {
+        const float u = shz_divf(ys - ty[i], ty[j] - ty[i]);
+        ox[n] = shz_lerpf(tx[i], tx[j], u); oy[n] = ys; oz[n] = shz_lerpf(tz[i], tz[j], u); n++;
+      }
+    }
+    if (n < 3) continue;
+    /* A convex 3- or 4-gon as a strip: 0 1 2, or 0 1 3 2. */
+    static const int8_t s3[3] = {0, 1, 2}, s4[4] = {0, 1, 3, 2};
+    const int8_t *ord = n == 3 ? s3 : s4;
+    for (int i = 0; i < n; i++) {
+      const int q = ord[i];
+      vtx_uv(ox[q], oy[q], oz[q], shz_fmaf(ox[q] - cx, half, 0.5f), shz_fmaf(oy[q] - cy, half, 0.5f), c, i == n - 1);
+    }
+  }
+}
+
 /* The haze: linear in distance, from FOG_NEAR rows ahead (none) to
  * FOG_FAR (all), just short of the horizon. The rows take it per vertex
  * (each row lies at one depth), into a haze lit by the sun's glow, so the
@@ -1100,6 +1147,11 @@ static void camera_update(void) {
  * as it grows. */
 #define BURN_FAR 1000.0f /* = 1 / Z_SUN */
 #define BURN_NEAR 4.0f
+/* The burn reaches nearer at the corona's centre than at its rim (by these
+ * factors on the distance): a ridge coming nearer leaves the glare from
+ * the rim in, not all at once. */
+#define BURN_IN 1.6f
+#define BURN_OUT 2.5f
 
 static float sun_x, sun_y, glow;
 /* The disc is laid on the picture in SUN_SLICES equal parts at depths over
@@ -1125,6 +1177,18 @@ static float sun_land[SUN_SLICES][SUN_BINS];
 #define GLARE_CORONA 0.3f /* the corona's radius * (1 + this) */
 #define GLARE_ALPHA 0.6f  /* the second corona pass (burn's alpha) */
 #define GLARE_DEPTH 0.62f /* the pane's reach (as burn): about 30 rows */
+
+/* The corona's size and how deep it burns, this frame. */
+static float corona_r(void) {
+  const float grow = shz_smoothstepf(s.t, T_TUTTI, T_FINAL);
+  return SUN_R * shz_lerpf(3.4f, 5.0f, grow) * shz_fmaf(GLARE_CORONA, s.glare * (1.0f - grow), 1.0f);
+}
+/* Where the burn reaches into the land it is laid on in three layers, each
+ * a third of it, at distances spread BURN_SPREAD either way: a ridge coming
+ * nearer leaves the glare in small steps. The third layer covers only the
+ * corona below the land's top (corona_top); above it there is only sky. */
+#define BURN_SPREAD 1.8f
+static float corona_top;
 
 /* The dawn glow at a screen point. */
 static inline rgb_t glow_at(float x, float y) {
@@ -1226,6 +1290,8 @@ static void draw_op_body(void) {
   static uint32_t ctop[NP], cline[NP], cbot[NP];
   for (int k = 0; k < SUN_SLICES; k++)
     for (int b = 0; b < SUN_BINS; b++) sun_land[k][b] = 1e9f;
+  const float cor_r = corona_r();
+  corona_top = 1e9f;
   for (int r = 0; r < ROWS; r++) {
     const row_t *row = &rows[r];
     const float zc = (float)row->index * ROW_D - camz;
@@ -1278,6 +1344,7 @@ static void draw_op_body(void) {
       px[n] = shz_fmaf(k, x - cx, CX);
       py[n] = shz_fmaf(k, shz_fmaf(-row->h[i], flat, drop), HORIZON_Y);
       ymin = shz_fminf(ymin, py[n]);
+      if (shz_fabsf(px[n] - sun_x) < cor_r) corona_top = shz_fminf(corona_top, py[n]);
       if (hides && n > 0 && px[n] > sun_x - SUN_R && px[n - 1] < sun_x + SUN_R) {
         /* The line from the last sample to this one, at the bins' middles. */
         const float x0 = px[n - 1], inv = shz_invf(shz_fmaxf(px[n] - x0, 0.01f));
@@ -1462,19 +1529,19 @@ static void draw_tr_body(void) {
   /* At the climax the corona grows, and S burns into the land: the
    * composite's depth limit comes in from the sky to BURN_NEAR, so the
    * farthest ridges wash out in the glare first, then nearer ones. */
-  const float grow = shz_smoothstepf(s.t, T_TUTTI, T_FINAL);
   const float timed = shz_sqrtf(shz_smoothstepf(s.t, T_BROAD, T_WHITE0));
   const float burn = shz_fmaxf(timed, GLARE_ALPHA * s.glare);
   const float reach = shz_fmaxf(timed, GLARE_DEPTH * s.glare);
-  const float cr = SUN_R * shz_lerpf(3.4f, 5.0f, grow) * shz_fmaf(GLARE_CORONA, s.glare * (1.0f - grow), 1.0f),
-              dr = SUN_R / 0.97f;
-  const float z_comp = shz_invf(BURN_FAR * shz_powf(BURN_NEAR / BURN_FAR, reach));
+  const float cr = corona_r(), dr = SUN_R / 0.97f;
+  const float d_comp = BURN_FAR * shz_powf(BURN_NEAR / BURN_FAR, reach);
+  const float z_mid = BURN_IN / d_comp, z_rim = shz_fmaxf(1.0f / (d_comp * BURN_OUT), 1.0f / BURN_FAR);
   if (sun_y - cr > H) return;
   xmtrx_screen();
 
   /* 1. S = corona over its octagon (it covers it, so no clear), its alpha
    *    the burn,
-   * 2. P += S where nothing nearer than z_comp is: the sky, and at the
+   * 2. P += S where nothing nearer than the fan is (z_mid at the centre,
+   *    z_rim at the rim): the sky, and at the
    *    climax the land beyond the burn's reach,
    * 3. while burning, P += S * burn (S's alpha) once more,
    * 4. S = disc over its square (the texture's corners are black), its
@@ -1483,13 +1550,34 @@ static void draw_tr_body(void) {
    *    depth is: the land hides the disc as it comes out of the haze, the
    *    burn only lays the corona's glare on it. */
   const rgb_t disc = {1.0f * bright * 1.3f, 0.9f * bright * 1.3f, 0.7f * bright * 1.3f};
-  hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
-  octagon(sun_x, sun_y, cr, Z_SUN, argb(burn, (rgb_t){1.0f * bright, 0.62f * bright, 0.36f * bright}));
-  hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
-  octagon(sun_x, sun_y, cr, z_comp, 0xffffffffu);
-  if (burn > 0.0f) {
+  const rgb_t corona = {1.0f * bright, 0.62f * bright, 0.36f * bright};
+  /* Layers only where the burn reaches the land, and over the land. */
+  const float ys = corona_top - 2.0f;
+  const bool layered = BURN_IN * BURN_SPREAD / d_comp > 1.0f / (RISE_FAR + 2.0f) && ys < sun_y + cr;
+  if (!layered) {
+    hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
+    octagon(sun_x, sun_y, cr, Z_SUN, argb(burn, corona));
+    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+    octagon_fan(sun_x, sun_y, cr, z_mid, z_rim, 0xffffffffu);
+    if (burn > 0.0f) {
+      hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+      octagon_fan(sun_x, sun_y, cr, z_mid, z_rim, 0xffffffffu);
+    }
+  } else {
+    /* S: above ys the corona, alpha burn: the two full layers add S and
+     * S * burn there, as above. Below it a third of S * (1 + burn), alpha
+     * one: each of the three layers adds that. */
+    const float third = (1.0f + burn) * (1.0f / 3.0f);
+    const rgb_t low = {clamp01(corona.r) * third, clamp01(corona.g) * third, clamp01(corona.b) * third};
+    const float m0 = shz_powf(BURN_SPREAD, 2.0f / 3.0f), m2 = 1.0f / m0;
+    hdr_txr(tex_corona, PVR_BLEND_ONE, PVR_BLEND_ZERO, false, true, PVR_DEPTHCMP_ALWAYS);
+    octagon_fan_part(sun_x, sun_y, cr, Z_SUN, Z_SUN, ys, false, argb(burn, corona));
+    octagon_fan_part(sun_x, sun_y, cr, Z_SUN, Z_SUN, ys, true, argb(1.0f, low));
+    hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_ONE, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
+    octagon_fan(sun_x, sun_y, cr, z_mid * m2, shz_fmaxf(z_rim * m2, 1.0f / BURN_FAR), 0xffffffffu);
+    octagon_fan_part(sun_x, sun_y, cr, z_mid * m0, shz_fmaxf(z_rim * m0, 1.0f / BURN_FAR), ys, true, 0xffffffffu);
     hdr_col(PVR_LIST_TR_POLY, false, PVR_BLEND_SRCALPHA, PVR_BLEND_ONE, true, false, PVR_DEPTHCMP_GEQUAL, false);
-    octagon(sun_x, sun_y, cr, z_comp, 0xffffffffu);
+    octagon_fan(sun_x, sun_y, cr, z_mid, z_rim, 0xffffffffu);
   }
   /* By now the corona has burnt the disc's square white (pc-enDjinn: no
    * pixel changes from 74.7 s on): the disc's two passes add nothing. */

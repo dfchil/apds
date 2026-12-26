@@ -503,13 +503,25 @@ static inline float curve_drop(float z) { return CURVE_R > 0.0f ? z * z * (0.5f 
 #define ROLL_K 0.11f     /* roll in radians per unit a second sideways */
 #define ROLL_MAX 0.40f   /* about 23 degrees */
 #define CLEARANCE 0.35f   /* the camera's least height over the land ahead */
-#define LOOK_Z 5.0f       /* rows this far ahead count for the clearance */
+#define LOOK_Z 5.0f       /* rows this far ahead count for the clearance, */
+#define LOOK_T 1.0f       /* or as far as the camera flies in this long */
 /* The height follows its target as a critically damped spring (angular
  * frequency, per second): quicker up than down, never a kink. It lags a
  * ramp by 2 / w, so it aims at the climb that far ahead. */
 #define H_W_UP 2.4f
 #define H_W_DOWN 1.9f
 #define H_LEAD (2.0f / H_W_UP)
+#define H_W_LAND 4.0f
+/* Sideways the camera aims at the path Z_AIM rows ahead, read between the
+ * rows so it moves on as the camera does, and follows it as a critically
+ * damped spring too (X_W per second): no kinks as rows come and go. */
+#define Z_AIM 3.0f
+#define X_W 6.0f
+/* Below FLOOR over the land right under it, the camera is pushed up by a
+ * stiff spring; NEAR_MIN under that it is set on it (should not happen). */
+#define FLOOR 0.25f
+#define NEAR_MIN 0.1f
+#define FLOOR_W 10.0f
 /* Pitch: the nose follows the climb, a fraction of the flight path's angle
  * (vertical speed over V0), at most PITCH_MAX radians. */
 #define PITCH_K 0.9f
@@ -853,6 +865,8 @@ static struct {
   float t;              /* music time, seconds */
   float cam_x, cam_h;   /* camera: sideways and height */
   float cam_vh;         /* its height's speed, units a second */
+  float cam_vx;         /* its sideways speed */
+  float near;           /* the land right below, smoothed over a few frames */
   float roll;           /* the picture's turn, radians */
   float glare;          /* how much of the sun's disc stands clear, smoothed */
   float pitch;          /* the nose up (+), radians */
@@ -1020,30 +1034,56 @@ static void intro_start(void) {
  * front of it. */
 static void camera_update(void) {
   const float camz = cam_z(s.t);
-  float target_x = s.cam_x, ground = 0.0f, near = 0.0f;
+  float ground = 0.0f, near = 0.0f, aim_a = s.cam_x, aim_b = s.cam_x, aim_u = 0.0f;
+  int aim_index = -1;
   for (int r = 0; r < ROWS; r++) {
     float zc = (float)rows[r].index * ROW_D - camz;
-    if (zc >= 2.0f && zc < 3.0f) target_x = rows[r].path_x;
-    if (zc >= Z_DROP && zc < LOOK_Z) {
+    if (zc >= Z_AIM - ROW_D && zc < Z_AIM) {
+      aim_index = rows[r].index;
+      aim_a = rows[r].path_x;
+      aim_u = (Z_AIM - zc) * (1.0f / ROW_D);
+    }
+  }
+  const float look = shz_fmaxf(LOOK_Z, cam_z(s.t + LOOK_T) - camz);
+  for (int r = 0; r < ROWS; r++) {
+    float zc = (float)rows[r].index * ROW_D - camz;
+    if (rows[r].index == aim_index + 1) aim_b = rows[r].path_x;
+    if (zc >= Z_DROP && zc < look) {
+      /* Rows come into the look ahead and leave it gradually. */
+      const float wgt = clamp01(shz_fminf((look - zc) * (1.0f / ROW_D), (zc - Z_DROP) * (1.0f / 0.5f)));
+      const float wnear = clamp01((2.5f - zc) * (1.0f / ROW_D)); /* from 2.5 to 1.5 rows */
+      /* Where the camera will be over that row: on its way to the path. */
+      const float xr = shz_lerpf(s.cam_x, rows[r].path_x, clamp01(zc * (1.0f / (2.0f * Z_AIM))));
       for (float dx = -0.3f; dx <= 0.31f; dx += 0.15f) {
-        float h = row_height_at(&rows[r], s.cam_x + dx);
-        ground = shz_fmaxf(ground, h);
-        if (zc < 1.5f) near = shz_fmaxf(near, h);
+        float h = row_height_at(&rows[r], (zc < 2.5f ? s.cam_x : xr) + dx);
+        ground = shz_fmaxf(ground, h * wgt);
+        near = shz_fmaxf(near, h * wnear);
       }
     }
   }
-  const float old_x = s.cam_x;
-  s.cam_x = shz_lerpf(s.cam_x, target_x, 0.09f);
+  const float dt = 1.0f / 60.0f;
+  const float target_x = shz_lerpf(aim_a, aim_b, aim_u);
+  s.cam_vx += dt * shz_fmaf(X_W * X_W, target_x - s.cam_x, -2.0f * X_W * s.cam_vx);
+  s.cam_x = shz_fmaf(dt, s.cam_vx, s.cam_x);
   /* Bank into the sideways moves, like a plane in a turn. */
-  float want_roll = -ROLL_K * (s.cam_x - old_x) * 60.0f;
+  float want_roll = -ROLL_K * s.cam_vx;
   want_roll = shz_clampf(want_roll, -ROLL_MAX, ROLL_MAX);
   s.roll = shz_lerpf(s.roll, want_roll, 0.07f);
-  float want = shz_fmaxf(climb(s.t + H_LEAD), ground + CLEARANCE);
-  const float dt = 1.0f / 60.0f, w = want > s.cam_h ? H_W_UP : H_W_DOWN;
-  s.cam_vh += dt * shz_fmaf(w * w, want - s.cam_h, -2.0f * w * s.cam_vh);
+  const float music = climb(s.t + H_LEAD), land = ground + CLEARANCE;
+  const float want = shz_fmaxf(music, land);
+  /* Up quicker as the land ahead comes above the camera's clearance:
+   * it is near (gradually, so the push has no kink). */
+  const float w = want > s.cam_h ? shz_lerpf(H_W_UP, H_W_LAND, clamp01((land - s.cam_h) * 2.0f)) : H_W_DOWN;
+  float acc = shz_fmaf(w * w, want - s.cam_h, -2.0f * w * s.cam_vh);
+  s.near = shz_lerpf(s.near, near, 0.25f);
+  if (s.cam_h < s.near + FLOOR) { /* the land right below: push up */
+    const float a_floor = shz_fmaf(FLOOR_W * FLOOR_W, s.near + FLOOR - s.cam_h, -2.0f * FLOOR_W * shz_fminf(s.cam_vh, 0.0f));
+    acc = shz_fmaxf(acc, a_floor);
+  }
+  s.cam_vh += dt * acc;
   s.cam_h = shz_fmaf(dt, s.cam_vh, s.cam_h);
-  if (s.cam_h < near + 0.2f) { /* never into the land right below */
-    s.cam_h = near + 0.2f;
+  if (s.cam_h < near + NEAR_MIN) { /* never into it */
+    s.cam_h = near + NEAR_MIN;
     s.cam_vh = shz_fmaxf(s.cam_vh, 0.0f);
   }
   /* Soft limit: PITCH_MAX * u / sqrt(1 + u^2). */
@@ -1564,7 +1604,7 @@ static void intro_updater(void *data) {
   enj_render_list_add(PVR_LIST_TR_POLY, draw_tr, NULL);
 #ifdef APDS_INTRO_SHOTS
   if (shot_dir)
-    fprintf(stderr, "cam %d %.4f %.4f %.4f %.4f %.4f %.4f\n", shot_frame, s.t, s.cam_h, s.cam_vh, s.pitch, s.roll, s.glare);
+    fprintf(stderr, "cam %d %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", shot_frame, s.t, s.cam_h, s.cam_vh, s.pitch, s.roll, s.glare, s.cam_x);
   shot_take();
 #endif
 
